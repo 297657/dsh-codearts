@@ -581,5 +581,52 @@ HTTP 400 {"code":11128,"msg":"request illegal",
 - 桌面端没跑时 `listModels` 返回空（不让选择器出现必失败的渠道）。
 
 ### 观测接口
-`GET /api/codearts-checkin/workbuddy` → { provider, desktop, loggedIn, account, models }
+`GET /api/codearts-checkin/workbuddy` → { provider, desktop, loggedIn, account, models, restriction }
 `POST /api/codearts-checkin/workbuddy/refresh` → 强制刷新模型目录
+
+---
+
+## 11. v0.9.7：WorkBuddy 桥梁「账号受限」修复（2026-12-02）
+
+参考项目：`D:\WorkBuddy_work\2026-12-02-16-14-04\_ref_dsh-get-it-for-free`
+（GitHub `hulibuld/dsh-get-it-for-free`，只读取其 `vendor/channel-pack/pack.js`
+与 `docs/FIXES.md`，未运行其代码）。**全程未用真实账号做任何请求**。
+
+### 根因（两层）
+1. **直连身份头落后**：`workbuddy-direct.js` 每次请求都换新 `X-Conversation-ID`，
+   `b3` 是四段、trace 头不共享同一 traceId，UA 固定用国内站写法。
+   参考项目 11-28 的结论是上游按「像不像官方客户端」加权，需要
+   **会话级稳定 ID（30 分钟空闲）/ 轮级 ID / 每请求 ID 三层**，
+   且 traceparent + b3 + X-Trace-ID 共享同一 traceId；缺这些头更容易被判异常活动。
+2. **11140 被误判成可重试错误**：`classifyFailure` 早先把「拦截」列进
+   `TRANSIENT_HINTS`，11140（账号因异常活动被风控）的文案命中后会退避重试，
+   白发请求继续推高风控。参考项目对 11140 的处理是「标记该账号 + 换号/停手」。
+
+### 改动
+- `lib/workbuddy-direct.js`：按凭据缓存会话 ID（只留 token 尾部作内存键）、
+  三层 ID、共享 traceId、补 `X-Agent-Type: main`；`X-IDE-Type` 按参考项目
+  对话路径保持产品名 `WorkBuddy`（`CLI` 只用于凭据刷新接口）；按域名区分 UA
+  （`.ai/.com` → `WorkBuddy AI`，其余 `WorkBuddy`），删掉非官方的 `acp-connection-id`。
+- `lib/workbuddy-llm.js`：
+  - `CHANNEL_MARKER_PATTERNS` 补齐参考项目的 3 条身份段与第二句路径说明，
+    整段改写排在品牌折叠之前（后端按 ≈110 字符连续窗口比对，折叠后整段匹配不上）；
+  - 新增 `isAccountRestricted()`，`classifyFailure` 最先判 11140 → `restricted`；
+  - `WorkBuddyAdapter` 增加按凭据摘要（SHA-256）记的冷却表，命中后
+    **不重试、不再探测**，默认 15 分钟（`DSH_CODEARTS_WB_RESTRICT_COOLDOWN_MS`）；
+    错误对象带 `code=11140`、`restricted=true`，文案提示不要反复测真实账号；
+  - 导出 `WorkBuddyAdapter` / `neutralizeChannelMarkers` / `classifyFailure` 供离线探针。
+- `index.js`：`GET /workbuddy` 增加本地只读的 `restriction` 冷却状态。
+- `package.json` → v0.9.7；README 更新已知约束与环境变量。
+
+### 必须记住的边界
+- 这些头**救不回已被撤销/限制的会话**（参考项目 11-28 对 revoked token 三组头都是
+  同一个 401 `Session has been revoked`）。账号当前若真的处于服务端风控中，
+  代码只能停止加重，不能解除；等风控自然解除，之后再用正常频率使用。
+- 参考项目还有「机器指纹轮换」等更激进的手段，以及调用用户自己登录的 CLI 车道；
+  **没有移植**——前者属于对抗风控，后者需要用户自行安装登录 CLI。
+- 探针一律用假凭据 + 假 fetch。真实账号只做正常使用，不用于探测。
+
+### 验证
+离线探针：`D:\WorkBuddy_work\2026-12-02-16-14-04\_dsh_offline_verify.mjs`
+（会话 ID 稳定性 / 头形状 / UA / 指纹改写 / 11140 只发一次并冷却）。
+改完**必须重启 DSH** 才生效（link 包源码即时生效但宿主不热更）。

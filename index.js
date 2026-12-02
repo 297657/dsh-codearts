@@ -913,6 +913,8 @@ export function apply(ctx) {
               nickname: account.nickname,
               pluginEnabled: account.pluginEnabled,
             },
+            // 11140 账号受限的冷却状态：只读本地内存，不打上游
+            restriction: await workBuddyChannel.adapter.restrictionState().catch(() => null),
             models,
           })
           return
