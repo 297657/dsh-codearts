@@ -85,6 +85,22 @@ docs/             说明文档（功能清单、SOP、DSH 接入说明）
 - **WorkBuddy 模型渠道有两种传输**：桌面端在跑时走 wbipc 命名管道（官方路径）；否则用登录凭据直连网关（v0.9.0 起，手机可用）。两者都要本设备登录了 WorkBuddy 账号。渠道校验（11128）校验的是消息文本指纹（system/assistant 里的第三方 agent 片段），插件已内置改写 + system 降级两道处理。
 - 直连模式遇到 `11140`（账号因异常活动被风控，即「账号受限」）时属服务端策略，与平台无关。v0.9.7 起插件会**立即停止重试**并把该凭据冷却 15 分钟（可用 `DSH_CODEARTS_WB_RESTRICT_COOLDOWN_MS` 调整），状态可在 `/api/codearts-checkin/workbuddy` 的 `restriction` 字段查看。这些措施只能防止继续加重风控，**不能解除服务端已有的限制**；请等风控自然解除，并用真实账号只做正常使用、不要反复探测。
 - 直连的网关头已对齐参考实现：会话级稳定 ID + 轮级/每请求 ID 三层归属头、共享 traceId 的 traceparent/B3、按域名区分的 UA。这些头只降低健康账号被误判为异常的概率，救不回已失效/被限制的会话。
+- v0.9.8 起，`429` 不再当普通瞬时错误重试：一般限流与 `6004` 频率额度耗尽分别解析重置时间并冷却，冷却期内插件不发任何请求。状态在 `/api/codearts-checkin/workbuddy` 的 `cooldown` 字段，设置页也会显示剩余秒数。
+
+### 更新提示与排障日志（v0.9.8+）
+
+本项目是 `link:` 安装，DSH 插件管理器不会弹原生更新提示。插件改为自己检查 GitHub Release：打开设置页会自动查一次，有新版本就显示横幅和手机一键更新命令；网络失败静默，不影响签到。
+
+- **要让提示生效，必须在 GitHub 发布一个 `tag=v0.9.8` 的 Release**（版本号与 `package.json` 一致）。只推代码、不发 Release，横幅不会出现。
+- 被拒请求日志是**可选**排障能力，默认关闭。需要抓 11128/11140 新指纹时，设置 `DSH_CODEARTS_WB_REJECTION_DUMP=1` 并重启 DSH；日志写到 `<DSH_HOME>/dsh-codearts/buddy-http.log`，只记被拒请求、Header 脱敏、8MB 轮转。**日志含对话正文，只留本机，排障后请删除，不要贴到公开渠道。** 设置页的「离线分析日志」只在本机扫描候选短语，不发任何请求。
+
+| 环境变量 | 作用 | 默认 |
+| --- | --- | --- |
+| `DSH_CODEARTS_WB_RESTRICT_COOLDOWN_MS` | 11140 账号受限冷却 | 15 分钟 |
+| `DSH_CODEARTS_WB_RATE_COOLDOWN_MS` | 429 一般限流默认冷却（有 Retry-After 时以服务端为准） | 60 秒 |
+| `DSH_CODEARTS_WB_QUOTA_COOLDOWN_MS` | 6004 拿不到重置时间时的保守等待 | 1 小时 |
+| `DSH_CODEARTS_WB_REJECTION_DUMP` | 是否写被拒请求日志（`1` 开启） | 关闭 |
+| `DSH_CODEARTS_UPDATE_URL` | 更新检查的 release 接口地址（离线桩/镜像用） | 官方仓库 |
 
 ## 📱 手机 / 桌面跨平台（v0.8.0+）
 

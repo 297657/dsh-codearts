@@ -630,3 +630,52 @@ HTTP 400 {"code":11128,"msg":"request illegal",
 离线探针：`D:\WorkBuddy_work\2026-12-02-16-14-04\_dsh_offline_verify.mjs`
 （会话 ID 稳定性 / 头形状 / UA / 指纹改写 / 11140 只发一次并冷却）。
 改完**必须重启 DSH** 才生效（link 包源码即时生效但宿主不热更）。
+
+## 12. v0.9.8：更新提示 + 被拒日志 + 额度细分（2026-12-02）
+
+### 为什么要做
+DSH 插件管理器的 `updateRefusal()` 只接受 registry / Git commit 安装；
+本项目是 `link:` 安装，光改 `package.json` 版本号**不会**触发原生更新提示。
+参照 `dsh-boot-suite`：插件自己读 GitHub releases/latest，设置页显示横幅。
+
+### 改动
+- 新增 `lib/workbuddy-fingerprints.js`：把 11128 指纹表抽成单一事实源，
+  适配器用它改写，日志分析器用它标出「改写没生效」的片段，不再两份表。
+- 新增 `lib/workbuddy-update-check.js`：`GET /api/codearts-checkin/update-check`
+  读 `api.github.com/repos/297657/dsh-codearts/releases/latest`，10s 超时、
+  256KB 上限、成功缓存 10 分钟、`?refresh=1` 强制；失败 `ok:false` 静默。
+  `DSH_CODEARTS_UPDATE_URL` 可覆盖（离线桩/镜像）。
+- 新增 `lib/workbuddy-rejection-log.js`：只在 11128/11140/6004 等被拒时
+  写 `<DSH_HOME>/dsh-codearts/buddy-http.log`，Header 脱敏、body 200KB、
+  响应 4KB、单文件 8MB 轮转。**默认关闭**，必须显式
+  `DSH_CODEARTS_WB_REJECTION_DUMP=1` 并重启；日志含对话正文，仅本机排障用。
+  `GET /rejection` 看状态，`POST /rejection/analyze` 纯离线列候选指纹（不发请求）。
+- `lib/workbuddy-llm.js`：
+  - `classifyFailure` 把 429 拆成 `quota`（6004 额度耗尽）与 `rate-limit`
+    （一般限流），两者**都不重试**，分别冷却；
+  - `parseResetInfo()` 读 `retry_after_ms` / `retryAfter` / `resetAt` /
+    `Retry-After` / 文案里的「HH:MM 重置」，按单位区分毫秒与秒；
+  - `WorkBuddyAdapter` 增加 `rateLimits`、`quotaState()`、`cooldownState()`；
+    `restrictionState()` 同时给 `restricted`（旧字段）和 `active`（新字段）；
+  - 冷却期内 `requestWithRetry` 直接抛 `RATE_LIMIT_COOLDOWN` / `ACCOUNT_RESTRICTED_COOLDOWN`，
+    不发任何请求；SSE 200 内的错误帧一样落盘 + 标记冷却。
+  - 环境变量：`DSH_CODEARTS_WB_RATE_COOLDOWN_MS`（默认 60s）、
+    `DSH_CODEARTS_WB_QUOTA_COOLDOWN_MS`（默认 1h，只在拿不到重置时间时用）。
+- `index.js`：`/workbuddy` 增加 `cooldown`（保留旧 `restriction`）；新增上述三个路由。
+- `client.js`：设置页进页面自动查更新、有更新显示横幅（下载页 + 手机一键命令）、
+  手动「检查更新」按钮；WorkBuddy 面板显示两段冷却剩余时间；被拒日志状态与离线分析按钮。
+- `package.json` → v0.9.8。
+
+### 必须记住的边界
+- **必须在 GitHub 发一个 tag=v0.9.8 的 Release**，否则 update-check 只会显示
+  「已是最新」，横幅永远不会出现。当前 CLI 环境没有 `gh`，需在网页手动发。
+- 被拒日志默认关闭；打开后会写对话正文，排障完要删 `buddy-http.log`。
+  绝不能把日志贴到公开渠道。
+- 更新检查、日志分析都只读本地/公开 release，不打 WorkBuddy 上游、不碰凭据。
+- 手机端：三个新模块都在 `lib/` 下，`tools/install-phone.mjs` 的 `copyItems`
+  已包含整个 `lib`，覆盖安装即可同步；分析按钮在宿主侧，手机浏览器可直接用。
+- 离线验收脚本已扩展到 7 组（新增 429/6004 冷却、更新检查本地桩、日志脱敏与分析）。
+
+### 验证
+同一探针 `_dsh_offline_verify.mjs`：全部离线通过，未用真实账号。
+改完仍需重启 DSH。

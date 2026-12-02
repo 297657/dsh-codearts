@@ -50,7 +50,25 @@ window.__ModuleLoader__.load({
       '.dcs_sessacts{margin-left:auto;display:flex;gap:8px}',
       '.dcs_sessrow{display:flex;align-items:center;gap:10px;font-size:12px;flex-wrap:wrap}',
       '.dcs_sessmodel{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;padding:1px 6px;border-radius:6px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1)}',
+      // v0.9.8：更新横幅 / 冷却状态 / 排障日志
+      '.dcs_upd{border-color:var(--dsw-alias-state-warn-primary)}',
+      '.dcs_updtitle{font-size:12.5px;font-weight:700;color:var(--dsw-alias-state-warn-primary);margin:0}',
+      '.dcs_link{color:var(--dsw-alias-accent-primary,#7aa2ff);text-decoration:none}',
+      '.dcs_link:hover{text-decoration:underline}',
+      '.dcs_cool{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;white-space:pre-wrap;word-break:break-all}',
+      '.dcs_cool.hot{color:var(--dsw-alias-state-error-primary)}',
+      '.dcs_cmd{margin:0;white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.6;padding:8px;border-radius:8px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1)}',
     ].join('')
+
+    /** 手机 DSH Go 的一键更新命令，与 README 的「在手机上一键安装」保持一致。 */
+    const PHONE_UPDATE_CMD = [
+      'cd /root 2>/dev/null || cd "$HOME"',
+      'curl -fsSL -o dsh-codearts.zip https://codeload.github.com/297657/dsh-codearts/zip/refs/heads/main \\\n'
+        + '  && python3 -c "import zipfile;zipfile.ZipFile(\'dsh-codearts.zip\').extractall(\'.\')" \\\n'
+        + '  && cd dsh-codearts-main \\\n'
+        + '  && node tools/install-phone.mjs',
+      '（没有 python3 时改用 unzip -o dsh-codearts.zip；跑完在 设置 › 本机引擎 › 重启引擎）',
+    ].join('\n')
 
     const STATE = {
       'checked-in': { label: '已签到', tone: 'ok' },
@@ -339,6 +357,13 @@ window.__ModuleLoader__.load({
       const [queue, setQueue] = useState(null)
       // WorkBuddy 模型渠道：桌面端是否在跑、wbipc 能读到几个模型。
       const [wb, setWb] = useState(null)
+      // v0.9.8：更新提示 / 冷却可视化 / 被拒日志排障（都只读，失败静默）
+      const [update, setUpdate] = useState(null)
+      const [checkingUpdate, setCheckingUpdate] = useState(false)
+      const [showPhoneCmd, setShowPhoneCmd] = useState(false)
+      const [rejection, setRejection] = useState(null)
+      const [analysis, setAnalysis] = useState(null)
+      const [analyzing, setAnalyzing] = useState(false)
 
       /**
        * 读状态。
@@ -368,6 +393,42 @@ window.__ModuleLoader__.load({
       }, [])
 
       useEffect(() => { void loadWorkBuddy() }, [loadWorkBuddy])
+
+      /** 进设置页自动查一次更新（宿主侧缓存 10 分钟）；失败静默，不影响签到。 */
+      const loadUpdate = useCallback(async force => {
+        setCheckingUpdate(true)
+        try {
+          setUpdate(await api(force === true ? '/update-check?refresh=1' : '/update-check', { timeout: 15_000 }))
+        } catch {
+          setUpdate(null)
+        } finally {
+          setCheckingUpdate(false)
+        }
+      }, [])
+
+      useEffect(() => { void loadUpdate(false) }, [loadUpdate])
+
+      /** 被拒日志只是排障材料：读状态与离线分析都不发上游请求。 */
+      const loadRejection = useCallback(async () => {
+        try { setRejection(await api('/rejection')) } catch { setRejection(null) }
+      }, [])
+
+      useEffect(() => { void loadRejection() }, [loadRejection])
+
+      const analyzeRejections = useCallback(async () => {
+        setAnalyzing(true)
+        try {
+          setAnalysis(await api('/rejection/analyze', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{}',
+          }))
+        } catch {
+          setAnalysis({ ok: false })
+        } finally {
+          setAnalyzing(false)
+        }
+      }, [])
 
       /** 拉一次本机在途会话。失败只让面板停在旧值，不弹错——它只是观测面。 */
       const loadSessions = useCallback(async () => {
@@ -531,10 +592,22 @@ window.__ModuleLoader__.load({
 
         h('div', { className: 'dcs_actions' },
           h('button', { type: 'button', className: 'dcs_btn primary', disabled: busy || claiming, onClick: claim }, claiming ? '签到中…' : '立即签到'),
-          h('button', { type: 'button', className: 'dcs_btn ghost', disabled: busy || claiming, onClick: () => { void load(true); void loadWorkBuddy() } }, busy ? '刷新中…' : '刷新')),
+          h('button', { type: 'button', className: 'dcs_btn ghost', disabled: busy || claiming, onClick: () => { void load(true); void loadWorkBuddy(); void loadRejection() } }, busy ? '刷新中…' : '刷新'),
+          h('button', { type: 'button', className: 'dcs_btn ghost', disabled: checkingUpdate, onClick: () => { void loadUpdate(true) } }, checkingUpdate ? '检查中…' : '检查更新')),
 
         error ? h('div', { className: 'dcs_panel' }, h('p', { className: 'dcs_note dcs_err' }, error)) : null,
         notice ? h('div', { className: 'dcs_panel' }, h('p', { className: 'dcs_note' }, notice)) : null,
+
+        // 更新横幅：link: 安装不会有 DSH 原生提示，这里自己问 GitHub latest release
+        update?.ok === true && update.hasUpdate
+          ? h('div', { className: 'dcs_panel dcs_upd' },
+            h('p', { className: 'dcs_updtitle' }, `有新版本 v${update.latest}（当前 v${update.current}）`),
+            h('p', { className: 'dcs_note' }, update.publishedAt ? `发布于 ${update.publishedAt}。桌面端可从下载页取新源码；手机端执行下面的命令后重启本机引擎。` : '桌面端可从下载页取新源码；手机端执行下面的命令后重启本机引擎。'),
+            h('div', { className: 'dcs_row' },
+              update.url ? h('a', { className: 'dcs_link', href: update.url, target: '_blank', rel: 'noreferrer' }, '打开下载页') : null,
+              h('button', { type: 'button', className: 'dcs_btn ghost', onClick: () => setShowPhoneCmd(value => !value) }, showPhoneCmd ? '收起手机命令' : '手机更新命令')),
+            showPhoneCmd ? h('pre', { className: 'dcs_cmd' }, PHONE_UPDATE_CMD) : null)
+          : null,
 
         // 模型渠道：CodeArts 走 devcloud，WorkBuddy 走 wbai（别名避开 OFM 的渠道黑名单）
         h('div', { className: 'dcs_panel' },
@@ -545,6 +618,38 @@ window.__ModuleLoader__.load({
                 ? '模型渠道：CodeArts 为「devcloud」；WorkBuddy 桌面端未运行，其在线模型暂不进选择器（启动桌面端后点「刷新」）。'
                 : `模型渠道：CodeArts 为「devcloud」；WorkBuddy 为「${wb.provider}」，已读到 ${wb.models?.length ?? 0} 个在线模型`
                   + `${wb.loggedIn === false ? '（桌面端尚未登录，先登录 WorkBuddy）' : ''}。`)),
+
+        // v0.9.8：冷却可视化。只展示本机内存状态，不打上游、不触发探测。
+        (wb?.cooldown?.restriction?.active || wb?.cooldown?.quota?.active)
+          ? h('div', { className: 'dcs_panel' },
+            [
+              wb.cooldown.restriction.active
+                ? `账号受限冷却：还需 ${Math.ceil(wb.cooldown.restriction.remainingMs / 1000)} 秒（11140 服务端风控）`
+                : null,
+              wb.cooldown.quota.active
+                ? `${wb.cooldown.quota.kind === 'quota' ? '频率额度耗尽' : '触发限流'}：还需 ${Math.ceil(wb.cooldown.quota.remainingMs / 1000)} 秒${wb.cooldown.quota.resetAt ? `，重置时间 ${wb.cooldown.quota.resetAt}` : ''}`
+                : null,
+            ].filter(text => text !== null).map((text, i) =>
+              h('p', { key: i, className: 'dcs_note dcs_cool hot' }, `${text}；期间插件不再发请求，请勿反复测试真实账号`)))
+          : null,
+
+        // v0.9.8：被拒请求落盘是可选排障能力，默认关闭；分析纯离线，不发请求。
+        h('div', { className: 'dcs_panel' },
+          h('p', { className: 'dcs_note' },
+            rejection?.enabled === true
+              ? `WorkBuddy 被拒日志已开启：${rejection.count ?? 0} 条${rejection.lastAt ? `，最近 ${rejection.lastAt}` : ''}。日志含对话正文，仅存本机，排障后请删除。`
+              : 'WorkBuddy 被拒日志未开启（设 DSH_CODEARTS_WB_REJECTION_DUMP=1 并重启 DSH；日志含对话正文，仅本机排障用）。'),
+          (rejection?.count ?? 0) > 0
+            ? h('button', { type: 'button', className: 'dcs_btn ghost', disabled: analyzing, onClick: () => { void analyzeRejections() } }, analyzing ? '分析中…' : '离线分析日志')
+            : null,
+          analysis?.ok === true
+            ? h('div', { className: 'dcs_note' },
+              h('p', null, `共 ${analysis.entries ?? 0} 条，命中码：${(analysis.codes ?? []).join(', ') || '无'}。命中已知指纹的片段排在前面。`),
+              (analysis.candidates ?? []).map((item, i) =>
+                h('p', { key: i, className: 'dcs_cool' }, `${item.known ? '[已知指纹未生效]' : '[新指纹候选]'} (${item.len}) ${item.text}`)))
+            : analysis?.ok === false
+              ? h('p', { className: 'dcs_note dcs_err' }, '日志分析失败（不影响插件使用）')
+              : null),
 
         result ? h('div', { className: 'dcs_panel' },
           h('p', { className: 'dcs_note' },

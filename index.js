@@ -44,6 +44,8 @@ import {
 } from './lib/codearts-llm.js'
 import { snapshot as sessionSnapshot, abortAllSessions, abortSession } from './lib/sessions.js'
 import { createWorkBuddyChannel, WORKBUDDY_PROVIDER, probeDesktop } from './lib/workbuddy-llm.js'
+import { checkUpdate } from './lib/workbuddy-update-check.js'
+import { rejectionLogStatus, analyzeRejectionLog } from './lib/workbuddy-rejection-log.js'
 import { FALLBACK_IMAGE_PRICING } from './lib/image-pricing.js'
 import { KiloDirectAdapter, FREE_MODELS as KILO_FREE_MODELS, probeChat as probeKiloChat, probeCatalog as probeKiloCatalog } from './lib/kilo-direct.js'
 
@@ -903,6 +905,9 @@ export function apply(ctx) {
               contextWindow: row.contextWindow,
             }))
           } catch { /* 目录读不到时给空清单，不阻塞状态展示 */ }
+          // 冷却状态：只读本地内存，不打上游。restriction 保留旧字段名兼容，
+          // cooldown 是 v0.9.8 的完整视图（11140 风控 + 429/6004 额度）。
+          const cooldown = await workBuddyChannel.adapter.cooldownState().catch(() => null)
           json(res, 200, {
             provider: WORKBUDDY_PROVIDER,
             desktop,
@@ -913,8 +918,8 @@ export function apply(ctx) {
               nickname: account.nickname,
               pluginEnabled: account.pluginEnabled,
             },
-            // 11140 账号受限的冷却状态：只读本地内存，不打上游
-            restriction: await workBuddyChannel.adapter.restrictionState().catch(() => null),
+            restriction: cooldown?.restriction ?? null,
+            cooldown,
             models,
           })
           return
@@ -922,6 +927,23 @@ export function apply(ctx) {
         if (req.method === 'POST' && route === '/workbuddy/refresh') {
           const models = await workBuddyChannel.runtime.refreshCatalog()
           json(res, 200, { ok: true, models: models.map(row => ({ id: row.id, name: row.name })) })
+          return
+        }
+
+        // ── 更新检查：宿主侧读 GitHub latest release，失败静默（link: 安装没有原生提示）──
+        if (req.method === 'GET' && route === '/update-check') {
+          const refresh = url.searchParams.get('refresh') === '1'
+          json(res, 200, await checkUpdate({ force: refresh }))
+          return
+        }
+
+        // ── 被拒请求排障：只读状态 + 纯离线分析，都不打上游、不碰凭据 ──────────
+        if (req.method === 'GET' && route === '/rejection') {
+          json(res, 200, rejectionLogStatus())
+          return
+        }
+        if (req.method === 'POST' && route === '/rejection/analyze') {
+          json(res, 200, analyzeRejectionLog())
           return
         }
 
