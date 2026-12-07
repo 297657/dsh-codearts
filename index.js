@@ -18,7 +18,7 @@
  * 本插件如实呈现，不猜测、不伪造「已签到」。
  */
 
-import { randomBytes } from 'node:crypto'
+import { randomBytes, createHash } from 'node:crypto'
 
 import { CHANNELS, channelById, accountsOf, readCredential, resolveCredential } from './lib/credentials.js'
 import { codeArtsIdentity } from './lib/identity.js'
@@ -43,7 +43,7 @@ import {
   fetchQueueStatus,
 } from './lib/codearts-llm.js'
 import { snapshot as sessionSnapshot, abortAllSessions, abortSession } from './lib/sessions.js'
-import { createWorkBuddyChannel, WORKBUDDY_PROVIDER, probeDesktop } from './lib/workbuddy-llm.js'
+import { createWorkBuddyChannel, WORKBUDDY_PROVIDER, WORKBUDDY_DESKTOP_PROVIDER, probeDesktop } from './lib/workbuddy-llm.js'
 import { checkUpdate } from './lib/workbuddy-update-check.js'
 import { rejectionLogStatus, analyzeRejectionLog } from './lib/workbuddy-rejection-log.js'
 import { FALLBACK_IMAGE_PRICING } from './lib/image-pricing.js'
@@ -679,13 +679,64 @@ export function apply(ctx) {
   //
   // WorkBuddy 渠道的凭据解析器：供手机端「直连」用（无 Windows 桌面端时）。
   // 与签到共用 credentialOf 双通道，桌面读文件、手机读 ctx.credentials。
+  // 兼容保留：单凭据视图 = 池里第一个账号（旧调用方/设置页还在用）。
   const resolveWorkBuddyCredential = async () => {
-    const account = accountsOf('workbuddy').find(row => row.enabled !== false)
-    if (account === undefined) return undefined
-    const resolved = await credentialOf(account, deps)
-    return resolved.ok ? resolved.credential : undefined
+    const pool = await resolveWorkBuddyPool()
+    return pool[0]?.credential
   }
-  const workBuddyChannel = createWorkBuddyChannel({ logger, resolveCredential: resolveWorkBuddyCredential })
+
+  /**
+   * 取**所有**启用中的 WorkBuddy 账号凭据（v0.9.9 账号池化）。
+   *
+   * WorkBuddy 渠道用它做按账号隔离冷却：服务端 11140/429/6004 都是**账号级**
+   * 风控，A 账号受限时 B 账号仍然健康——以前只解析第一个账号的凭据，冷却键
+   * 全体共用，A 撞墙把 B 也锁死了。这里返回 { accountId, credential } 数组，
+   * 适配器按请求实际用的凭据记冷却，谁的锁锁谁。
+   *
+   * 身份去重与 CodeArts 池同理：同一账号加两次，服务端风控也只算一份，
+   * 本地当两个账号轮转只会白白发请求。WorkBuddy 凭据没有 JWT 身份段，
+   * 用 access_token 摘要去重（与适配器的冷却键同一套算法）。
+   */
+  const resolveWorkBuddyPool = async () => {
+    const rows = []
+    const seen = new Set()
+    for (const account of accountsOf('workbuddy')) {
+      if (account.enabled === false) continue
+      try {
+        const resolved = await credentialOf(account, deps)
+        if (!resolved.ok) continue
+        const token = resolved.credential?.access_token
+        const key = typeof token === 'string' && token !== ''
+          ? createHash('sha256').update(token).digest('hex')
+          : account.credentialRef
+        if (seen.has(key)) continue
+        seen.add(key)
+        rows.push({
+          accountId: account.id,
+          nickname: account.nickname,
+          credential: resolved.credential,
+        })
+      } catch { /* 换个账号就是了 */ }
+    }
+    return rows
+  }
+  // ── WorkBuddy 双渠道（v0.9.9 PC 端分离）─────────────────────────────────────
+  // wbai        ：固定凭据直连 + 账号池轮转（mode:'pool'）。多账号按账号隔离
+  //               冷却，A 撞 11140/429/6004 只锁 A，B 继续可用。PC/手机通用。
+  // wbai-desktop：桌面端 wbipc 单账号（mode:'desktop'）。桌面端在跑才可用，
+  //               与 wbai 完全独立——两边各自的模型目录、会话、冷却互不影响。
+  // 单凭据视图 resolveWorkBuddyCredential 兼容保留（设置页/旧调用方）。
+  const workBuddyChannel = createWorkBuddyChannel({
+    logger,
+    resolveCredential: resolveWorkBuddyCredential,
+    resolvePool: resolveWorkBuddyPool,
+    mode: 'pool',
+  })
+  const workBuddyDesktopChannel = createWorkBuddyChannel({
+    logger,
+    resolveCredential: resolveWorkBuddyCredential,
+    mode: 'desktop',
+  })
 
   ctx.inject(['llm'], scoped => {
     const llm = scoped.llm
@@ -722,40 +773,53 @@ export function apply(ctx) {
       }
     }, 'dsh-codearts-checkin: kilo direct adapter')
 
-    // ── WorkBuddy 渠道（别名 wbai，避开 OFM 的 provider 黑名单）────────────
-    // 这个渠道强依赖本机的 WorkBuddy 桌面端：wbipc 命名管道 + 127.0.0.1 的
-    // 18488/18489/18490 探测端口。手机 DSH Go 上两者都不存在，注册一个连不上
-    // 的渠道只会让用户选中后报错。所以照搬 Our Free Model 的「桌面专属渠道
-    // 闸门」：先探测桌面端，探测不到就整条渠道不注册，安全降级；桌面端行为
-    // 完全不变。与 CodeArts 渠道互不影响——这里失败只丢 WorkBuddy。
+    // ── WorkBuddy 双渠道注册（v0.9.9 PC 端分离）─────────────────────────────
+    // wbai（池直连）：只要本设备登录了 WorkBuddy 账号就注册——凭据直连不依赖
+    //   桌面端，PC 与手机同一套逻辑，多账号轮转 + 按账号冷却隔离。
+    // wbai-desktop（桌面 wbipc）：桌面端在跑才注册，走桌面登录的单账号。
+    // 两个渠道完全独立：模型目录分开缓存、冷却各自记账，任一失败不影响另一个。
     scoped.effect(() => {
-      let dispose = undefined
+      const disposables = []
       let cancelled = false
-      void probeDesktop().then(async desktop => {
-        if (cancelled) return
-        // 桌面端在跑 → wbipc 通道；不在跑但有本设备登录的 WorkBuddy 账号 →
-        // 直连通道（手机 DSH Go）。两者都没有才跳过——避免空渠道出现在选择器。
-        let available = desktop?.running === true
-        if (!available) {
+
+      // wbai：账号池直连（有启用账号即注册）
+      void (async () => {
+        try {
           const credential = await resolveWorkBuddyCredential().catch(() => undefined)
-          available = credential !== undefined
+          if (cancelled) return
+          if (credential === undefined) {
+            logger.info?.('dsh-codearts-checkin: 本设备未登录 WorkBuddy 账号，跳过 wbai 池渠道')
+            return
+          }
+          disposables.push(llm.registerAdapter([WORKBUDDY_PROVIDER], workBuddyChannel.adapter))
+          logger.info?.(`dsh-codearts-checkin: WorkBuddy 池渠道 registered as ${WORKBUDDY_PROVIDER}（直连 + 账号轮转）`)
+        } catch (error) {
+          logger.warn?.(`dsh-codearts-checkin: wbai 渠道注册失败（不影响其它渠道）：${error?.message ?? error}`)
         }
-        if (!available) {
-          logger.info?.('dsh-codearts-checkin: 无 WorkBuddy 桌面端、本设备也未登录 WorkBuddy 账号，跳过 wbai 渠道')
+      })()
+
+      // wbai-desktop：桌面端 wbipc（桌面在跑才注册，保持原有闸门行为）
+      void probeDesktop().then(desktop => {
+        if (cancelled) return
+        if (desktop?.running !== true) {
+          logger.info?.('dsh-codearts-checkin: WorkBuddy 桌面端未运行，跳过 wbai-desktop 渠道')
           return
         }
         try {
-          dispose = llm.registerAdapter([WORKBUDDY_PROVIDER], workBuddyChannel.adapter)
-          logger.info?.(`dsh-codearts-checkin: WorkBuddy llm adapter registered as ${WORKBUDDY_PROVIDER}`)
+          disposables.push(llm.registerAdapter([WORKBUDDY_DESKTOP_PROVIDER], workBuddyDesktopChannel.adapter))
+          logger.info?.(`dsh-codearts-checkin: WorkBuddy 桌面渠道 registered as ${WORKBUDDY_DESKTOP_PROVIDER}（wbipc 单账号）`)
         } catch (error) {
-          logger.warn?.(`dsh-codearts-checkin: WorkBuddy 渠道注册失败（不影响签到）：${error?.message ?? error}`)
+          logger.warn?.(`dsh-codearts-checkin: wbai-desktop 渠道注册失败（不影响 wbai）：${error?.message ?? error}`)
         }
       }).catch(() => {})
+
       return () => {
         cancelled = true
-        try { dispose?.() } catch { /* 已释放 */ }
+        for (const dispose of disposables) {
+          try { dispose?.() } catch { /* 已释放 */ }
+        }
       }
-    }, 'dsh-codearts-checkin: workbuddy adapter')
+    }, 'dsh-codearts-checkin: workbuddy adapters')
   })
 
   // ── Web 路由 ──────────────────────────────────────────────────────────────
@@ -906,12 +970,29 @@ export function apply(ctx) {
             }))
           } catch { /* 目录读不到时给空清单，不阻塞状态展示 */ }
           // 冷却状态：只读本地内存，不打上游。restriction 保留旧字段名兼容，
-          // cooldown 是 v0.9.8 的完整视图（11140 风控 + 429/6004 额度）。
+          // cooldown 是 v0.9.8 的完整视图（11140 风控 + 429/6004 额度），
+          // v0.9.9 起 cooldown.accounts 附每账号视图；池渠道与桌面渠道分开展示。
           const cooldown = await workBuddyChannel.adapter.cooldownState().catch(() => null)
+          const desktopCooldown = await workBuddyDesktopChannel.adapter.cooldownState().catch(() => null)
+          // 账号池概览（不含凭据，只给 nickname / 是否在冷却）。
+          const pool = await resolveWorkBuddyPool().catch(() => [])
+          const poolView = pool.map(row => {
+            const view = cooldown?.accounts?.find(entry => {
+              // accounts 视图按冷却键聚合；这里用凭据摘要对齐到账号。
+              return workBuddyChannel.adapter.restrictionKeyFor(row.credential, row.accountId) === entry.key
+            })
+            return {
+              accountId: row.accountId,
+              nickname: row.nickname,
+              restriction: view?.restriction ?? { active: false, remainingMs: 0, until: null },
+              quota: view?.quota ?? { active: false, remainingMs: 0 },
+            }
+          })
           json(res, 200, {
             provider: WORKBUDDY_PROVIDER,
             desktop,
             transport: workBuddyChannel.runtime.transport,
+            mode: workBuddyChannel.runtime.mode,
             loggedIn: account !== null,
             account: account === null ? null : {
               uid: account.uid,
@@ -920,6 +1001,12 @@ export function apply(ctx) {
             },
             restriction: cooldown?.restriction ?? null,
             cooldown,
+            desktopProvider: WORKBUDDY_DESKTOP_PROVIDER,
+            desktopChannel: {
+              available: desktop.running === true,
+              cooldown: desktopCooldown,
+            },
+            pool: poolView,
             models,
           })
           return
