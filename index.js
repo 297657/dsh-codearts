@@ -341,6 +341,10 @@ async function mapLimit(items, limit, worker) {
 const STATUS_TTL_MS = Number(process.env.DSH_CODEARTS_STATUS_TTL_MS ?? '90000')
 let statusCache = null
 
+// 占位账号超时阈值：登录轮询上限 5 分钟，留一倍余量到 10 分钟。
+// 超过这个时间还带 pending 且凭据没写入，认定为进程被回收留下的孤儿条目。
+const PENDING_LOGIN_MAX_AGE_MS = Number(process.env.DSH_CODEARTS_PENDING_MAX_AGE_MS ?? '600000')
+
 /** 状态发生了写操作（签到/增删/启停）后必须失效，否则界面会停在旧结果上。 */
 function invalidateStatusCache() {
   statusCache = null
@@ -375,11 +379,43 @@ async function collectStatus(deps, options = {}) {
     for (const account of accountsOf(channel.id)) tasks.push({ channel, account })
   }
 
-  const queried = await mapLimit(tasks, 3, async ({ channel, account }) => ({
+  let queried = await mapLimit(tasks, 3, async ({ channel, account }) => ({
     channel,
     account,
     status: await statusOf(channel.id, account, deps),
   }))
+
+  // ── 清理超时未完成的占位账号 ──────────────────────────────────────────────
+  // 只清三类条件同时成立的账号，绝不碰真实账号：
+  //   1. 带 pending:true（登录流程自己打的占位标记，真实账号没有）；
+  //   2. 创建时间已超过登录超时窗口（默认 5 分钟，这里留到 10 分钟，
+  //      避免手机端时钟偏差或正在进行的登录被误清）；
+  //   3. statusOf 明确报「找不到凭据」（凭据确实没写进来）。
+  // 手机端授权等待期间进程若被系统回收，正常失败清理的 catch 不会执行，
+  // 占位账号就会永久残留成一条恒 error 的「找不到凭据 XXX」。
+  const stalePending = queried.filter(item =>
+    item.account.pending === true
+    && typeof item.account.createdAt === 'number'
+    && Date.now() - item.account.createdAt > PENDING_LOGIN_MAX_AGE_MS
+    && item.status?.state === 'error'
+    && typeof item.status.message === 'string'
+    && item.status.message.startsWith('找不到凭据 '))
+  if (stalePending.length > 0) {
+    const removedIds = new Set()
+    for (const { channel, account } of stalePending) {
+      try {
+        removeAccount(channel.id, account.id)
+        removedIds.add(account.id)
+        pushNotice(channel.id,
+          `已清理未完成的登录「${account.nickname || account.id}」；请重新添加并登录。`, 'warn')
+        deps.logger?.info?.(`dsh-codearts-checkin: 清理超时占位账号 ${channel.id}/${account.id}`)
+      } catch (error) {
+        deps.logger?.warn?.(`dsh-codearts-checkin: 清理占位账号失败 ${channel.id}/${account.id}：${error?.message ?? error}`)
+      }
+    }
+    // 只在本次响应里过滤，不递归重查——避免极端情况下的自调用循环。
+    if (removedIds.size > 0) queried = queried.filter(item => !removedIds.has(item.account.id))
+  }
 
   // 身份回填要串行落盘：`updateAccount` 是读-改-写，并发写会互相覆盖。
   const patches = []
@@ -633,7 +669,7 @@ export function apply(ctx) {
   // 续期要能把新凭据写回存储，而 inject 是异步的：用 getter 而不是抓当前值，
   // 否则自动签到那一轮可能拿到 null，续期成功却写不回去。
   // getCredentials 供 credentialOf 走双通道读取（手机端必需）。
-  const deps = { getStore: () => credentials, getCredentials: () => credentials }
+  const deps = { getStore: () => credentials, getCredentials: () => credentials, logger }
 
   // ── 取一份「现在就能用」的 CodeArts 凭据（含临期自动续期）─────────────────
   // 模型渠道与签到共用同一条取凭据路径，续期逻辑只写一遍。
@@ -1196,6 +1232,11 @@ export function apply(ctx) {
               credentialRef: refName,
               refreshable: false,
               createdAt: Date.now(),
+              // 占位标记：授权成功写回凭据后清除（见下方 .then）。
+              // 手机端授权等待可达 5 分钟，进程被系统回收时下方的失败清理
+              // catch 不会执行，占位账号会永久残留成「找不到凭据」。状态页
+              // 据此标记清理超时未完成的占位账号，且只清这一类，不碰真实账号。
+              pending: true,
             })
           } catch (error) {
             // 占位账号没落盘就别留着回调服务器和轮询——它最多会挂 3~5 分钟。
@@ -1232,6 +1273,7 @@ export function apply(ctx) {
                   identityKey: identity?.key,
                   expiresAt: result.expiresAt,
                   refreshable: result.refreshable,
+                  pending: false,
                 })
                 // 这次添加成功了，之前那些「超时 / 失败」的旧提示就不再成立，
                 // 留着只会让人以为账号没加上——清掉，换一条成功回执。
@@ -1245,6 +1287,7 @@ export function apply(ctx) {
                   nickname: result.nickname.length > 0 ? result.nickname : accountId,
                   expiresAt: result.expiresAt,
                   refreshable: result.refreshable,
+                  pending: false,
                 })
               }
               invalidateStatusCache()
