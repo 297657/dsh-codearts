@@ -58,6 +58,16 @@ window.__ModuleLoader__.load({
       '.dcs_cool{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;white-space:pre-wrap;word-break:break-all}',
       '.dcs_cool.hot{color:var(--dsw-alias-state-error-primary)}',
       '.dcs_cmd{margin:0;white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.6;padding:8px;border-radius:8px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1)}',
+      // 登录二维码面板（手机端微信登录闭环）
+      '.dcs_qr{align-items:center;text-align:center;gap:10px}',
+      '.dcs_qrnote{margin:0;font-size:13px;font-weight:680;color:var(--dsw-alias-label-primary)}',
+      '.dcs_qrsteps{margin:0;padding-left:20px;text-align:left;display:flex;flex-direction:column;gap:4px;font-size:11.5px;line-height:1.6;color:var(--dsw-alias-label-secondary);align-self:stretch}',
+      '.dcs_qrsteps li{padding-left:2px}',
+      '.dcs_warn{color:var(--dsw-alias-state-warn-primary)}',
+      '.dcs_qractions{display:flex;gap:6px;flex-wrap:wrap;justify-content:center}',
+      '.dcs_qrimg{padding:8px;border-radius:10px;background:#fff;display:inline-flex;line-height:0}',
+      '.dcs_qrimg svg{width:220px;height:220px;display:block}',
+      '.dcs_qrlink{margin:0;font-size:10px;word-break:break-all;color:var(--dsw-alias-label-tertiary);max-width:100%}',
     ].join('')
 
     /** 手机 DSH Go 的一键更新命令，与 README 的「在手机上一键安装」保持一致。 */
@@ -349,7 +359,9 @@ window.__ModuleLoader__.load({
       const [acting, setActing] = useState('')
       const [adding, setAdding] = useState('')
       const [notice, setNotice] = useState('')
-      // 每添加一次自增一次：用来触发「等授权完成后自动刷新」的 effect。
+      // 登录二维码：手机端用微信「扫一扫 → 相册」识别后，微信内置浏览器会
+      // 走公众号网页授权（而不是跳小程序），授权完成后插件自动收 token。
+      const [qr, setQr] = useState(null)      // 每添加一次自增一次：用来触发「等授权完成后自动刷新」的 effect。
       // 不能只依赖 notice 字符串——同一句文案不会让 React 重渲染。
       const [addSeq, setAddSeq] = useState(0)
       // 会话面板：本机在途流（服务端没有查询接口，只能管好自己发起的）。
@@ -551,12 +563,30 @@ window.__ModuleLoader__.load({
           })
           const url = res?.loginUrl
           if (typeof url !== 'string' || url === '') throw new Error('服务端没有返回登录地址')
+          // 二维码面板只给手机端用：桌面浏览器打开登录页本来就能正常扫微信
+          // 二维码，不需要这一步；手机上系统浏览器会把「微信登录」抢成小程序
+          // deeplink，才必须走「相册选二维码 → 微信内置浏览器」这条路。
+          const isMobileUA = /Android|iPhone|iPad|iPod|Mobile/i.test(
+            typeof navigator === 'object' ? (navigator.userAgent ?? '') : '')
+          const qrActive = isMobileUA && typeof res?.loginQrSvg === 'string' && res.loginQrSvg !== ''
+          if (qrActive) {
+            setQr({
+              channel: channel.id,
+              url,
+              svg: res.loginQrSvg,
+              savedPath: typeof res?.loginQrPath === 'string' ? res.loginQrPath : '',
+            })
+          } else {
+            setQr(null)
+          }
           if (popup !== null && !popup.closed) {
             try { popup.location.replace(url) } catch { window.open(url, '_blank', 'noopener') }
           } else {
             window.open(url, '_blank', 'noopener')
           }
-          setNotice('已打开授权页：完成登录后账号会自动出现在列表里（授权窗口最多保留几分钟，超时请重试）。')
+          setNotice(qrActive
+            ? '已生成登录二维码（手机端专用）。按面板上的步骤用微信扫码完成授权。'
+            : '已打开授权页：完成登录后账号会自动出现在列表里（授权窗口最多保留几分钟，超时请重试）。')
           setAddSeq(seq => seq + 1)
         } catch (e) {
           try { if (popup !== null && !popup.closed) popup.close() } catch { /* 关不掉就算了 */ }
@@ -597,6 +627,40 @@ window.__ModuleLoader__.load({
 
         error ? h('div', { className: 'dcs_panel' }, h('p', { className: 'dcs_note dcs_err' }, error)) : null,
         notice ? h('div', { className: 'dcs_panel' }, h('p', { className: 'dcs_note' }, notice)) : null,
+
+        // 登录二维码面板：手机端微信登录的唯一闭环路径。
+        // 微信扫一扫 → 相册 → 选这张图 → 微信内置浏览器打开授权链接 →
+        // 公众号网页授权点「允许」→ 插件后台轮询拿到 token。
+        qr
+          ? h('div', { className: 'dcs_panel dcs_qr' },
+            h('p', { className: 'dcs_qrnote' }, '用微信扫码完成登录'),
+            h('div', { className: 'dcs_qrimg', dangerouslySetInnerHTML: { __html: qr.svg } }),
+            h('ol', { className: 'dcs_qrsteps' },
+              qr.savedPath !== ''
+                ? h('li', null, '二维码已自动保存到相册（微信相册里最新一张）')
+                : h('li', null, '先截图保存这张二维码（电源键 + 音量下键），每次登录都要重新截'),
+              h('li', null, '打开微信，点右上角「+」→「扫一扫」'),
+              h('li', null, '点右下角「相册」，选择刚保存的二维码图'),
+              h('li', null, '微信会自动打开授权页，点「微信登录」再点「允许」'),
+              h('li', null, '回到 DSH，账号会自动出现在列表里（约 5~20 秒）')),
+            h('p', { className: 'dcs_note dcs_warn' },
+              '每次登录都要重新点「添加账号」取新二维码（5 分钟内有效）。不要用手机浏览器直接打开下面的链接，那样会跳转到小程序、无法完成登录。'),
+            h('div', { className: 'dcs_qractions' },
+              h('button', {
+                type: 'button', className: 'dcs_btn ghost',
+                onClick: async () => {
+                  try {
+                    await navigator.clipboard.writeText(qr.url)
+                    setNotice('登录链接已复制：可发到微信里点开，或在电脑浏览器打开扫码。')
+                  } catch {
+                    setNotice('复制失败，请手动打开页面上的链接。')
+                  }
+                },
+              }, '复制链接'),
+              h('button', { type: 'button', className: 'dcs_btn ghost', onClick: () => setQr(null) }, '收起')),
+            h('p', { className: 'dcs_qrlink' },
+              h('a', { className: 'dcs_link', href: qr.url, target: '_blank', rel: 'noreferrer' }, qr.url)))
+          : null,
 
         // 更新横幅：link: 安装不会有 DSH 原生提示，这里自己问 GitHub latest release
         update?.ok === true && update.hasUpdate

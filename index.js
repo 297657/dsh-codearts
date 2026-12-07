@@ -21,6 +21,7 @@
 import { randomBytes, createHash } from 'node:crypto'
 
 import { CHANNELS, channelById, accountsOf, readCredential, resolveCredential } from './lib/credentials.js'
+import { qrSvg, qrPng } from './lib/qr.js'
 import { codeArtsIdentity } from './lib/identity.js'
 import { findDuplicateAccount, markDuplicates } from './lib/duplicates.js'
 import { fetchBuddyStatus, fetchBuddyCredit, claimBuddy } from './lib/buddy.js'
@@ -1305,7 +1306,38 @@ export function apply(ctx) {
             })
             .finally(() => { void closeLogin() })
 
-          json(res, 200, { ok: true, accountId, channel, loginUrl })
+          // 手机上系统浏览器会把「微信登录」抢成微信小程序 deeplink（小程序那条
+          // 链不回传授权，轮询必然超时）。把授权链接渲染成二维码后，用微信
+          // 「扫一扫 → 相册」打开：微信会用内置浏览器加载，页面这时走公众号
+          // 网页授权（open.weixin.qq.com/connect/oauth2/authorize），点一下
+          // 「允许」就闭环——这就是 PC 端网页登录在手机上的等价形态。
+          //
+          // 同时把 PNG 直接写进手机相册：省掉「先截图再扫码」这一步，用户打开
+          // 微信相册就能选到最新一张。写失败不影响主流程（前端仍显示 SVG）。
+          //
+          // 二维码用内置实现（lib/qr.js）：手机安装脚本不跑 npm install，
+          // 不能引入外部依赖。
+          let loginQrSvg
+          let loginQrPath
+          try {
+            loginQrSvg = qrSvg(loginUrl)
+            try {
+              const { mkdir, writeFile } = await import('node:fs/promises')
+              const dir = '/sdcard/DCIM/Camera'
+              await mkdir(dir, { recursive: true })
+              const name = `workbuddy-login-${accountId}.png`
+              await writeFile(`${dir}/${name}`, qrPng(loginUrl))
+              loginQrPath = `${dir}/${name}`
+            } catch {
+              // 相册不可写（桌面端 / 权限不足）：保持 undefined，前端提示改用截图。
+              loginQrPath = undefined
+            }
+          } catch {
+            // 生成失败不影响主流程：前端会退化成只显示链接。
+            loginQrSvg = undefined
+          }
+
+          json(res, 200, { ok: true, accountId, channel, loginUrl, loginQrSvg, loginQrPath })
           return
         }
         json(res, 404, { error: `no route for ${req.method} ${route}` })

@@ -12,7 +12,7 @@ DSH（DeepSeek Harness）的 Cordis 插件，挂在 `~/.dsh` 宿主上运行。�
 | 三渠道签到 | `buddy`（CodeBuddy 中国版）/ `workbuddy` / `codearts`（华为云 CodeArts），启动后 15s 自动跑一轮 |
 | 剩余积分显示 | 三渠道余额面板：WorkBuddy / CodeBuddy 精确积分、CodeArts 资源包余量，按包聚合 |
 | 会话治理 | 查询排队状态（`/api/v1/queue/status`）、并发闸门（每账号 3 路）、主动终止、45s 冷却 |
-| 账号管理 | 设置页内 CodeBuddy 扫码登录、CodeArts AK/SK 登录，多账号池按身份判重（refresh_token JWT 解析） |
+| 账号管理 | 设置页内 CodeBuddy / WorkBuddy 扫码登录（手机端出二维码图 + 自动存相册，微信「扫一扫 → 相册」即可完成授权）、CodeArts AK/SK 登录，多账号池按身份判重（refresh_token JWT 解析） |
 | 模型渠道 | CodeArts 注册 `devcloud/*` provider（DSML 工具通道）；WorkBuddy 注册两个别名 provider——`wbai/*`（凭据直连 + 多账号池轮转）与 `wbai-desktop/*`（桌面端 wbipc 单账号），分段续写、11128 指纹改写内建 |
 | Kilo 免费池直连（v0.9.3+） | `kilodirect/*` provider，匿名直连 `api.kilo.ai`，绕过 Magpie 本地网关的挂死与共享池限流；默认开思考（medium）并抬高最低输出预算，实测会吃空正文的 `nemotron lightning` 自动降到 low |
 | 上下文压缩兼容 | `wbai/*`、`devcloud/*`、`kilodirect/*` 都实现同步的 `imageRequestPricing()`，修复压缩/模型切换报 `imageRequestPricing is not a function` |
@@ -131,6 +131,17 @@ docs/             说明文档（功能清单）
 - **WorkBuddy 双渠道**（v0.9.9）：`wbai` 是固定凭据直连 + 账号池轮转（PC/手机通用，`DirectClient.useCredential` 把一次请求连分段续写都钉在同一个账号上）；`wbai-desktop` 只在桌面端在跑时注册，走 wbipc 单账号。两渠道独立冷却、独立模型目录缓存。注册逻辑见 `index.js`：本设备未登录 WorkBuddy 就不注册 `wbai`，桌面端未运行就不注册 `wbai-desktop`，都不影响签到。逆向 WorkBuddy 客户端确认：11128「渠道校验」校验的是消息文本指纹（≈110 字符连续窗口比对）而非设备签名，网关身份头（Bearer + X-User-Id/X-Enterprise-Id + X-IDE-* + x-codebuddy-request 等）全部可从凭据和固定值构造。插件内置指纹改写 + system 降级两道处理。
 - **新环境账号池**：`channel-pack/state.json` 不存在时按空池初始化并自动建目录，手机首次添加账号不会失败。
 - 手机上首次使用需在各渠道**重新登录**（CodeArts 是一次性 refresh_token，多设备不能共用同一份凭据）。WorkBuddy 直连需本设备先添加一个 WorkBuddy 账号（设置页扫码登录）。
+
+#### 手机端微信登录（v0.9.12+）
+
+手机系统浏览器会把登录页的「微信登录」抢成微信小程序 deeplink，而小程序那条链不回传授权，后台轮询必然超时。v0.9.12 起改为：
+
+1. 点「添加账号」，设置页直接渲染登录二维码（服务端生成 SVG，同时把 PNG 写进 `/sdcard/DCIM/Camera/workbuddy-login-<账号>.png`）；
+2. 打开微信 →「+」→「扫一扫」→ 右下角「相册」，选中刚保存的二维码；
+3. 微信用**内置浏览器**打开授权链接，点「微信登录」→「允许」；
+4. 插件后台轮询拿到 token，账号自动入池（约 5~20 秒）。
+
+要点：二维码 5 分钟内有效，每次登录都要重新点「添加账号」取新的；不要用手机浏览器直接打开授权链接（会跳小程序）。PC 端不受影响——桌面浏览器打开登录页仍按原方式扫微信二维码，二维码面板只在移动 UA 下出现。二维码生成是插件内置实现（`lib/qr.js` + `lib/vendor-qrcode.cjs`，MIT），不引入 npm 依赖，手机安装脚本无需 `npm install`。
 
 ### 在手机 DSH Go 上一键安装
 
