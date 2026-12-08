@@ -13,3 +13,8 @@ auto-checkin.json
 *.bak-sync-*
 our-free-model/
 data/
+
+# ── 本地研究/临时备份/交接草稿：含第三方解包产物与本机绝对路径，不入库 ──
+.research/
+*.bak-before-*
+docs/交接-*.md

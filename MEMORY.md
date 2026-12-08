@@ -679,3 +679,194 @@ DSH 插件管理器的 `updateRefusal()` 只接受 registry / Git commit 安装�
 ### 验证
 同一探针 `_dsh_offline_verify.mjs`：全部离线通过，未用真实账号。
 改完仍需重启 DSH。
+
+---
+
+## PC 端 WorkBuddy 渠道无模型（2026-12-08）
+
+现象：PC 端 dsh-codearts 设置页里 WorkBuddy 渠道模型为空；手机端正常。
+代码没变（`lib/model-catalog.js` 的 `/v3/config` → `/v2` 兜底仍有效）。
+根因是**本机账号池数据**再次被清掉：`~/.dsh/.credentials.yaml` 的 `WORKBUDDY_ACCOUNT_411D5451`
+ref 与 `~/.dsh/channel-pack/state.json` 的 `workbuddy-411d5451` 条目都不在，
+`accountsOf('workbuddy')` 返回空 → `wbai` 渠道不注册 → 选择器无模型。
+手机端凭据在 DSH Go 自己的 `ctx.credentials` 服务里，不读这两个文件，所以不受影响。
+
+修复：从 `*.bak-before-purge-tencent-20261207-150153` 恢复这两条，
+改前备份为 `*.bak-before-wb-restore-20261208062548`。离线核验：
+`accountsOf('workbuddy')` = 1（id/provider/enabled/credentialRef 齐全），JSON 可解析，
+未读取未回显任何凭据值、未打上游。重启 DSH 后生效。
+
+**排查顺序**：先查 `accountsOf('workbuddy')` 是否为空，再查 `/v3/config` 端点；
+别一上来改模型目录代码。
+
+## 账号池审计（v0.9.13，2026-12-08）
+
+两次 WorkBuddy 模型"凭空消失"都源于 `channel-pack/state.json` 与 `.credentials.yaml` 里的
+条目被清掉，但旧代码只打一行 `logger.info('...跳过 wbai 池渠道')`，事后无法区分
+「没登录」与「登录后被删」。新增 `lib/account-audit.js`（旁路只读，不参与主流程）：
+
+- 启动基线 + 与上次 `snapshot.json` 对比 → 抓 DSH 停机期间的删除（事件 `startup-diff`）；
+- `watchFile` 轮询两个文件（2s，`persistent:false`）→ 抓运行中被外部进程改写（`runtime-change`）；
+- 条目/凭据引用消失时 `logger.warn`，同时追加 `~/.dsh/dsh-codearts-audit/audit-YYYY-MM-DD.jsonl`，
+  记录事实、前后账号数、mtime、`pid` 与可用 `*.bak-*` 备份路径；
+- `noteExpectedChange(reason)` 让插件自身写入（加/删/启停/回填）记成 info 并标注原因，避免误报；
+- 安全边界：只记录 id / provider / enabled / credentialRef（引用名）与凭据文件顶层 key 名，
+  **绝不读取 token 值**；`snapshot.json` 存现状、`last-good.json` 存最后一次含 workbuddy 的完好结构。
+
+同时把 `wbai` 未注册时的日志从 info 升级为 warn，明确写出「条目 N 条、可用凭据 0 条」并指向审计流水。
+
+验证：`D:/WorkBuddy_work/2026-11-10-15-53-59/account-audit-test.mjs`（临时 DSH_HOME、假账号、假 token）
+覆盖外部删除告警 / 自身写入不误报 / 停机期间删除 / 无 token 泄露，ALL PASS。
+真实账号池只读采样：11 条账号、14 个 ref、`workbuddy:1`（`workbuddy-411d5451` 在位）。
+
+**尚未做**：根因（谁清的条目）仍未定位；下次复发请直接看审计流水的 `ts` 与 `runtime-change`，
+再对照同一时刻的 `~/.dsh/dsh-purge`、插件更新记录。桌面登录态自动导入账号池的能力也还没有。
+
+### 自愈（同版本）
+
+`lib/self-heal.js` 三层保底，`index.js` 在 `apply()` 最早处接线：
+
+1. 条目丢失、凭据还在（最常见）→ `healFromSnapshot()` 从 `last-good.json` 取回 `id/provider/nickname/credentialRef`
+   写回 `state.json`，并调 `ensureWbai()` 补注册 `wbai`——**不用重启**。启动注册前也会先试一次自愈。
+2. 凭据引用也丢了 → 面板按钮 `POST /workbuddy/repair {action:'backup'}` 从 `*.bak-*` 搬回 ref 块
+   （写前备份为 `.credentials.yaml.bak-before-selfheal-<ts>`），随后补条目。
+3. 本机无残留 → 面板给出「重新登录一次，不需要桌面端」的明确指引。
+
+联动：`startAccountAudit({ onLoss })` 在检测到 workbuddy 条目/引用消失时回调自愈，形成「告警 → 自动修复」闭环；
+自愈写 state 时会 `noteExpectedChange`，审计只会记 info，不会自激循环。
+`GET /workbuddy` 新增 `diagnosis`（池是否可用、可恢复/缺凭据条目、可用备份、最近快照），面板据此决定显示按钮还是引导。
+
+测试（均临时 DSH_HOME + 假账号，不碰真实凭据）：
+- `self-heal-test.mjs`：三层保底 + 幂等 + 写前备份 + 无 token 泄露；
+- `audit-heal-glue-test.mjs`：外部删条目 → 审计告警 → 自动补回 → 渠道可用；
+- `account-audit-test.mjs`：审计四项断言。
+真实账号池只读诊断：`poolEmpty=false, usable=1`，快照已记录 `workbuddy-411d5451`。
+
+**注意**：`action:'backup'` 会把旧密钥写回凭据文件，属于用户显式动作，后台绝不自动执行。
+
+## 账号停用失效 + 首选账号 + 分段绑定账号（v0.9.14，2026-12-08）
+
+症状：模型能列出，但默认落到国际端账号 297657；在设置页停用它之后，调用仍报
+「账号 297657 仍在受限冷却中」，实际不可用。
+
+根因（三处叠加，都在代码里）：
+1. `listModels` 在 `pool` 模式下**不看账号池**，只看凭据解析器——账号全部停用后
+   模型仍然显示，点了必然失败。这是「能读到模型」与「一用就报错」并存的来源。
+2. `pickAccount()` 池空时直接 `return null`，**没有清 `currentAccount`**；随后
+   `restrictionState()` 仍用上一次选中的账号的冷却键判定，于是把「已停用账号的
+   历史冷却」当成当前状态抛出来，错误信息指的是旧账号，误导性极强。
+3. `resolveWorkBuddyPool` 的顺序等于 `state.json` 顺序，`pickAccount` 首次
+   `roundRobin = 0`。谁先登录谁永远排第一，所以「默认总是国际端账号」；而
+   `wbai-desktop` 用的是桌面端自己的登录态，与池内停用无关——停用池账号不会
+   影响桌面渠道，两条通道本来就是分离的。
+
+改动：
+- `workbuddy-llm.js`：`pickPool` 二次过滤 `enabled !== false` / `expired`；池空时
+  `pickAccount` 清空 `currentAccount`；`requestWithRetry` 池空且非 wbipc 抛
+  `NO_USABLE_ACCOUNT`（wbipc 用合成账号 `desktop` 继续，桌面渠道不被池牵连）；
+  `listModels` 在 pool 模式要求池非空；`stream()` 开头选一次账号并透传给所有
+  续写分段（`requestWithRetry(body, options, boundAccount)`，失败重试才解绑换人）。
+- `index.js`：`resolveWorkBuddyPool` 附带 `site/expiresAt/expired/preferred`，
+  稳定排序 = 首选 > 未过期 > 原顺序；新增 `POST /accounts/prefer`；状态里带
+  `preferred`。
+- `lib/credentials.js`：`accountsOf` 透出 `expiresAt` / `preferred`。
+- `lib/accounts.js`：`setPreferredAccount()`（同渠道唯一）；停用账号自动清除首选。
+- `client.js`：WorkBuddy 账号行加「设为首选」与「首选」标记。
+
+回归：`wb-account-binding-test.mjs`（假凭据/假 runtime）四项 ALL PASS——
+停用后不列模型、错误为「没有可用账号」、上游漏过滤也会被挡住、两段续写只选一次
+账号、池空时桌面渠道仍可用。另加临时 DSH_HOME 验证首选唯一性与停用清标记。
+
+性能：`workbuddy-direct.js` 的 `X-Conversation-ID` 按 token 缓存 30 分钟；以前
+每段换账号 = 每段换会话 ID，上游 prompt cache 全失效，长回答明显变慢。绑定账号
+后同一账号 + 同一会话贯穿整条回答，这一段是「之前没这么慢」的主要差异。
+
+### v0.9.14 补充：规则推广到全部受管渠道（同一轮）
+
+用户要求「不止 workbuddy 一个分支，整个插件都要这层逻辑」，据此把同一套规则铺开：
+
+- `lib/codearts-llm.js`：`poolOf()` 过滤 `enabled === false`（上游漏过滤也挡住）；
+  `listModels` 改为「池里至少有一条可用凭据」才列模型，不再只看第一个账号。
+- `index.js`：`resolveCodeArtsPool` 附 `enabled/expiresAt/expired/preferred`，与
+  WorkBuddy 同一套稳定排序（首选 > 未过期 > 原顺序）；CodeArts 适配器 `listModels`
+  先取池再退回单凭据；停用后重新启用、以及登录成功后都会 `ensureWbai()` 补注册
+  （否则启动时无可用账号 → 渠道没注册，用户得重启才能看到模型）。
+- `lib/self-heal.js`：`diagnoseProvider(provider)` 通用化，新增 `diagnoseAll()`；
+  `healFromSnapshot({providers})` 默认 `['workbuddy','buddy','codearts']`；
+  `restoreCredentialsFromBackup` 未指定 refs 时覆盖全部受管渠道；恢复时沿用快照里的
+  昵称。`diagnoseWorkBuddy()` 保留为兼容包装。
+- `index.js` 审计回调：任意受管渠道条目/引用消失都触发 `healAccounts()`（原 `healWorkBuddy`）。
+- `client.js`：三家渠道账号行都有「设为首选」与「首选」标记。
+
+测试：新增 `channel-guards-test.mjs`（假 AK/SK、临时目录）四项 PASS——
+CodeArts 全停用 → `MISSING_CREDENTIAL` 且不打上游；`enabled` 缺省不被误杀；
+CodeArts 条目被清可从快照补回且保留昵称；自愈幂等。
+连同原有四套测试全部 PASS。
+
+## 站点区分 + 「停用后模型整组消失」说清楚（v0.9.15，2026-12-08）
+
+症状：用户在设置页停用国际版账号（297657）后，模型选择器里 WorkBuddy 那组整体消失，
+被当成「国内版读不到模型」的故障。
+
+现场事实（只读核对，未打印 token）：
+- 账号池 3 条腾讯系：`workbuddy-411d5451`（domain **www.workbuddy.ai**，国际版，enabled:false）、
+  `buddy-08741ae2` / `buddy-b4d4e534`（domain **www.codebuddy.cn**，CodeBuddy 国内端）。
+- 所有历史凭据备份里只有 `.ai` 一条，**本机从未登录过 WorkBuddy 国内端**。
+- 插件里 `buddy` 渠道只做每日签到；模型通道只有 `wbai`（provider=workbuddy）与
+  `wbai-desktop`（桌面 wbipc）。所以停用唯一那条 workbuddy → 池空 → 渠道不注册 →
+  整组模型消失，这是 v0.9.14「停用即时生效」的预期行为，不是新 bug。
+
+改动：
+- `lib/credentials.js`：新增 `siteLabel(domain)`，`.ai`→国际版、`.cn`→国内版，只做展示。
+- `index.js`：账号状态行带 `site` / `siteHost`（来自凭据 `domain`，不读 token）；
+  `/accounts/toggle` 停用后若该渠道启用账号归零 → `logger.warn` + 响应 `warning`；
+  `wbai` 未注册告警区分「从未登录 / 全部停用（凭据仍在，点启用）/ 凭据失效」，
+  并点明 CodeBuddy 账号只签到不提供模型。
+- `lib/self-heal.js`：`diagnoseProvider` 增加 `disabled` 计数，把「全部停用」与
+  「凭据对不上」拆成两种原因；workbuddy 追加 `siblingNote` 说明 CodeBuddy 不提供模型。
+- `client.js`：账号行昵称旁显示站点徽章（title 为完整域名）；停用最后一条账号时
+  直接弹出服务端 `warning`；空池面板显示 `siblingNote`。
+
+验证：新增 `site-label-test.mjs`（临时 DSH_HOME、假账号）三项 PASS——站点映射、
+全部停用原因+启用指引+CodeBuddy 说明、重新启用后诊断恢复。其余五套离线测试全 PASS。
+
+**尚未做**：国内端（CodeBuddy，`www.codebuddy.cn`）账号接入模型通道。直连现用
+WorkBuddy 产品头（X-IDE-Type/Name=WorkBuddy、UA WorkBuddy/…），CodeBuddy 大概率要换
+CodeBuddyIDE 身份头与网关域名，协议未核实；且验证必须用真实账号，可能触发 11140 风控，
+故留待用户确认后再做。
+
+## 通道分离的缺陷与修复：国内版并入模型池（v0.9.16，2026-12-08）
+
+用户的原始设计是「通道分离」：`wbai`（账号池直连）与 `wbai-desktop`（桌面 wbipc）分开，
+provider 也按 `workbuddy` / `buddy` / `codearts` 分开。方向没错，但**分离维度选错了**：
+
+1. 分离的是「provider」，不是「站点」。`.ai`（国际版）与 `.cn`（国内版/CodeBuddy）是两个
+   独立站点，却只有一个 provider 承载 `.ai`；`buddy` 被当成"只签到"。于是停用国际版
+   → 模型池空 → 整组模型消失，而国内版明明已登录。
+2. 分离了通道，却把「身份头 + 模型目录」绑死在 workbuddy 一侧：产品头写死 `X-IDE-Type:
+   WorkBuddy`，模型缓存是渠道级单例，跨站点会拿错目录。
+3. 注册闸门是单值（`resolveWorkBuddyCredential` 取池首条）→ 一个账号决定整条渠道是否存在，
+   单点故障。
+4. 通道内选择是轮转+冷却，没有「站点亲和」：同一回答不能跨站点（目录与 prompt cache 都不同）。
+
+修复（v0.9.16）：
+- `index.js`：`resolveWorkBuddyPool` 同时读 `workbuddy` 与 `buddy`，行内带 `provider`/`site`/`siteHost`；
+  注册、停用告警、补注册都按「两侧合池」判断。
+- `lib/workbuddy-direct.js`：`gatewayHeaders` 按域名切产品身份——`.ai` 用 `WorkBuddy` 头与
+  `WorkBuddy/5.5.2 WorkBuddy AI/…` UA，`.cn`/codebuddy 用 `CodeBuddy` + `CodeBuddyIDE/1.106.1`，
+  `X-Domain` 始终来自凭据。
+- `lib/workbuddy-llm.js`：`stream()` 先选账号再读目录；站点变化时 `refreshCatalog()` 重读，
+  避免国际版模型 ID 打国内站。
+- `lib/self-heal.js`：诊断合池统计，输出 `sites` 逐条站点与 `siteNote` 分布说明。
+- `client.js`：账号行显示站点徽章（悬停看域名）；空池面板显示站点分布。
+
+验证：`site-label-test.mjs` 四项 PASS（两侧都停用才判空 / 只留国内版仍可用 / 两侧启用各 1 条），
+其余五套离线测试全 PASS。已探测确认国内站与 WorkBuddy 是同一套网关：`/v3/config` 均返回
+`code:0`，`/v2/chat/completions` 均 401（路由存在），故可复用同一客户端。
+
+仍未验证：国内版账号真实调用（用真实账号验证可能触发 11140，需用户自行决定）。
+
+### 还剩的耦合（诚实记录）
+- 渠道注册仍是全局一次：两侧都停用时渠道不注册，选择器整组消失（产品行为）。
+- 模型目录缓存是渠道级 + 站点切换作废，尚未做成 per-site Map（同站点多账号仍共用一份）。
+- 凭据文件共享：外部进程清 `.credentials.yaml` 会一次性影响所有账号——审计 + 自愈覆盖此场景。
