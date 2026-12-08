@@ -19,14 +19,15 @@
  */
 
 import { randomBytes, createHash } from 'node:crypto'
+import { statSync } from 'node:fs'
 
-import { CHANNELS, channelById, accountsOf, readCredential, resolveCredential } from './lib/credentials.js'
+import { CHANNELS, channelById, accountsOf, readCredential, resolveCredential, siteLabel, statePath, credentialsPath } from './lib/credentials.js'
 import { qrSvg, qrPng } from './lib/qr.js'
 import { codeArtsIdentity } from './lib/identity.js'
 import { findDuplicateAccount, markDuplicates } from './lib/duplicates.js'
 import { fetchBuddyStatus, fetchBuddyCredit, claimBuddy } from './lib/buddy.js'
 import { fetchCodeArtsStatus, claimCodeArts } from './lib/codearts.js'
-import { removeAccount, setAccountEnabled, addAccount, updateAccount } from './lib/accounts.js'
+import { removeAccount, setAccountEnabled, setPreferredAccount, addAccount, updateAccount } from './lib/accounts.js'
 import { startBuddyLogin, finishBuddyLogin } from './lib/buddy-login.js'
 import {
   startCodeArtsLogin,
@@ -44,7 +45,17 @@ import {
   fetchQueueStatus,
 } from './lib/codearts-llm.js'
 import { snapshot as sessionSnapshot, abortAllSessions, abortSession } from './lib/sessions.js'
-import { createWorkBuddyChannel, WORKBUDDY_PROVIDER, WORKBUDDY_DESKTOP_PROVIDER, probeDesktop } from './lib/workbuddy-llm.js'
+import {
+  createWorkBuddyChannel,
+  planWorkBuddyProviders,
+  WORKBUDDY_PROVIDER,
+  WORKBUDDY_DESKTOP_PROVIDER,
+  WORKBUDDY_LABEL,
+  WORKBUDDY_DESKTOP_LABEL,
+  probeDesktop,
+} from './lib/workbuddy-llm.js'
+import { startAccountAudit, auditLogPath } from './lib/account-audit.js'
+import { diagnoseWorkBuddy, diagnoseAll, healFromSnapshot, restoreCredentialsFromBackup, SUPPORTED_PROVIDERS } from './lib/self-heal.js'
 import { checkUpdate } from './lib/workbuddy-update-check.js'
 import { rejectionLogStatus, analyzeRejectionLog } from './lib/workbuddy-rejection-log.js'
 import { FALLBACK_IMAGE_PRICING } from './lib/image-pricing.js'
@@ -438,10 +449,16 @@ async function collectStatus(deps, options = {}) {
       .filter(item => item.channel.id === channel.id)
       .map(({ account, status }) => {
         const patch = patches.find(row => row.id === account.id)?.patch
+        // 站点来自凭据本身（登录时用的域名）。同一个腾讯账号在 .cn / .ai
+        // 是两个独立站点，模型与额度都不相通，面板上必须能区分。
+        const credential = readCredential(account.credentialRef)
         return {
           id: account.id,
           nickname: account.nickname,
           enabled: account.enabled,
+          preferred: account.preferred === true,
+          site: siteLabel(credential?.domain),
+          siteHost: typeof credential?.domain === 'string' ? credential.domain : '',
           ...status,
           ...(patch === undefined ? {} : patch),
         }
@@ -572,8 +589,13 @@ class CodeArtsAdapter {
   }
 
   async listModels(provider) {
-    const credential = await this.resolveCredential().catch(() => undefined)
-    // 没登录就不列模型：选择器里出现一个点了必失败的渠道比没有更糟
+    // 与 WorkBuddy 同一条规则：池里没有可用账号就不列模型。
+    // 以前只看「第一个账号能不能取到凭据」，池里其余账号修好了也照样空白。
+    const pool = this.resolvePool === undefined
+      ? []
+      : await this.resolvePool().catch(() => [])
+    const credential = pool[0]?.credential ?? await this.resolveCredential().catch(() => undefined)
+    // 没登录/全停用就不列模型：选择器里出现一个点了必失败的渠道比没有更糟
     if (credential === undefined) return []
     let catalog
     try {
@@ -658,6 +680,64 @@ let lastModel
 export function apply(ctx) {
   const logger = ctx.logger ?? console
 
+  // 渠道注册函数的引用：自愈成功 / 手动修复后要能补注册，所以先声明。
+  let ensureWbai = null
+
+  /**
+   * 保底自愈：条目被清掉但凭据还在时，直接从审计快照补回并补注册。
+   *
+   * v0.9.14 起覆盖全部受管渠道（workbuddy / buddy / codearts）：
+   * 之前只救 WorkBuddy，另外两个渠道的条目被清同样无解。
+   * 只在「确实有可恢复内容」时动手，正常状态一次诊断就返回，
+   * 不会干扰用户主动停用/退出账号的操作。
+   */
+  const healAccounts = async trigger => {
+    try {
+      const before = diagnoseAll()
+      const actionable = Object.values(before).some(
+        row => row.restorableFromSnapshot.length > 0 || row.refMissing.length > 0,
+      )
+      if (!actionable) return { ok: true, skipped: true, diagnosis: before }
+      const result = healFromSnapshot({ logger })
+      const wbRestored = result.restored.some(id =>
+        before.workbuddy?.restorableFromSnapshot.some(row => row.id === id))
+      const registered = wbRestored ? (await ensureWbai?.()) === true : false
+      if (result.restored.length > 0) {
+        logger.warn?.(
+          `dsh-codearts-checkin: [自愈] 触发（${trigger}）已恢复 ${result.restored.join(',')}，`
+          + `wbai 渠道${registered ? '已补注册' : '无需/待下次启动注册'}`,
+        )
+      } else if (result.needsBackup) {
+        logger.warn?.('dsh-codearts-checkin: [自愈] 凭据引用也不在本机了，请在设置页点「从本机备份恢复」，或重新登录一次（不需要桌面端）')
+      }
+      return { ...result, registered, diagnosis: diagnoseAll() }
+    } catch (error) {
+      logger.warn?.(`dsh-codearts-checkin: [自愈] 执行失败（不影响其它功能）：${error?.message ?? error}`)
+      return { ok: false, error: String(error?.message ?? error) }
+    }
+  }
+
+  // ── 账号池审计（最早挂载，不依赖 llm / webServer 注入）──────────────────
+  // WorkBuddy 模型两次「凭空消失」都是因为 state.json 里的账号条目被清掉，
+  // 而当时日志里一个字都没有，事后无从判断「没登录」还是「被删了」。
+  // 这里做旁路监听：启动基线 + 每次文件变化落盘，条目消失时 warn 并触发自愈。
+  let accountAudit = null
+  try {
+    accountAudit = startAccountAudit({
+      logger,
+      onLoss: record => {
+        // 任意受管渠道的条目/凭据引用消失都触发自愈，不只是 WorkBuddy。
+        const removed = (record?.removed ?? []).filter(row => SUPPORTED_PROVIDERS.includes(row.provider))
+        const refsRemoved = (record?.refsRemoved ?? []).filter(ref =>
+          SUPPORTED_PROVIDERS.some(provider => String(ref).startsWith(provider.toUpperCase())))
+        if (removed.length > 0 || refsRemoved.length > 0) void healAccounts('audit-loss')
+      },
+    })
+    ctx.effect?.(() => () => { accountAudit?.close?.() }, 'dsh-codearts-checkin: account audit')
+  } catch (error) {
+    logger.warn?.(`dsh-codearts-checkin: 账号池审计启动失败（不影响功能）：${error?.message ?? error}`)
+  }
+
   // 凭据服务：退出账号要真的把凭据从存储里清掉，只删池记录等于留下孤儿密钥。
   // 同时它也是跨平台读取凭据的唯一通道——手机 DSH Go 上没有桌面端的明文
   // YAML 文件，凭据只在这套服务里。缺了它：写/退出账号不可用，读取回退文件。
@@ -705,9 +785,23 @@ export function apply(ctx) {
           ?? account.id
         if (seen.has(key)) continue
         seen.add(key)
-        rows.push({ accountId: account.id, credential: resolved.credential })
+        const expiresAt = Number(account.expiresAt) > 0 ? Number(account.expiresAt) : 0
+        rows.push({
+          accountId: account.id,
+          credential: resolved.credential,
+          enabled: true,
+          expiresAt,
+          expired: expiresAt > 0 && expiresAt <= Date.now() + 60_000,
+          preferred: account.preferred === true,
+        })
       } catch { /* 换个账号就是了 */ }
     }
+    // 与 WorkBuddy 池同一套排序：首选 > 未过期 > 原顺序。
+    rows.sort((a, b) => {
+      if (a.preferred !== b.preferred) return a.preferred ? -1 : 1
+      if (a.expired !== b.expired) return a.expired ? 1 : -1
+      return 0
+    })
     return rows
   }
 
@@ -734,46 +828,127 @@ export function apply(ctx) {
    * 本地当两个账号轮转只会白白发请求。WorkBuddy 凭据没有 JWT 身份段，
    * 用 access_token 摘要去重（与适配器的冷却键同一套算法）。
    */
+  /**
+   * WorkBuddy 模型池：**国际版与国内版同池**。
+   *
+   * 腾讯这套账号在两个站点各有一套凭据：国际版走 `workbuddy`（domain `.ai`），
+   * 国内版走 `buddy`（domain `.cn`，产品名 CodeBuddy）。两边共用同一套网关
+   * （`/v3/config`、`/v2/chat/completions`），只是 X-Domain 与产品身份头不同。
+   * 以前只读 `workbuddy`，于是「停用国际版」就等于整个渠道没了——国内版明明
+   * 已登录，模型却一组都不出来。这里把两个 provider 合起来当同一个池。
+   */
+  /**
+   * 池缓存：v0.9.17 起国内版/国际版各有一个渠道实例，`pickPool` / `models` /
+   * 面板 / 冷却查询会反复要同一份池。每次重读 state.json + 逐个解析凭据 YAML
+   * 在「首字延迟」上是实打实的开销（用户反馈过变慢），所以按**文件 mtime**
+   * 做缓存：文件没动就复用，动了（停用/启用/登录/续期）立刻失效。
+   * 不用纯 TTL：点「停用」后还要等几秒才生效会让人以为没反应。
+   */
+  let wbPoolCache = { sig: '', at: 0, rows: [] }
+  const poolFileSignature = () => {
+    try {
+      return `${statSync(statePath()).mtimeMs}:${statSync(credentialsPath()).mtimeMs}`
+    } catch {
+      return 'missing'
+    }
+  }
+
   const resolveWorkBuddyPool = async () => {
+    const sig = poolFileSignature()
+    if (wbPoolCache.rows.length > 0 && sig !== 'missing' && sig === wbPoolCache.sig && Date.now() - wbPoolCache.at < 30_000) {
+      return wbPoolCache.rows
+    }
     const rows = []
     const seen = new Set()
-    for (const account of accountsOf('workbuddy')) {
-      if (account.enabled === false) continue
-      try {
-        const resolved = await credentialOf(account, deps)
-        if (!resolved.ok) continue
-        const token = resolved.credential?.access_token
-        const key = typeof token === 'string' && token !== ''
-          ? createHash('sha256').update(token).digest('hex')
-          : account.credentialRef
-        if (seen.has(key)) continue
-        seen.add(key)
-        rows.push({
-          accountId: account.id,
-          nickname: account.nickname,
-          credential: resolved.credential,
-        })
-      } catch { /* 换个账号就是了 */ }
+    const sources = [
+      { provider: 'workbuddy', fallbackSite: '国际版' },
+      { provider: 'buddy', fallbackSite: '国内版' },
+    ]
+    for (const source of sources) {
+      for (const account of accountsOf(source.provider)) {
+        if (account.enabled === false) continue
+        try {
+          const resolved = await credentialOf(account, deps)
+          if (!resolved.ok) continue
+          const token = resolved.credential?.access_token
+          const key = typeof token === 'string' && token !== ''
+            ? createHash('sha256').update(token).digest('hex')
+            : account.credentialRef
+          if (seen.has(key)) continue
+          seen.add(key)
+          const expiresAt = Number(account.expiresAt) > 0 ? Number(account.expiresAt) : 0
+          const domain = typeof resolved.credential?.domain === 'string' ? resolved.credential.domain : ''
+          rows.push({
+            accountId: account.id,
+            provider: source.provider,
+            nickname: account.nickname,
+            credential: resolved.credential,
+            // 站点：.ai 国际版 / .cn 国内版。既用于展示，也决定产品身份头。
+            site: siteLabel(domain) || source.fallbackSite,
+            siteHost: domain,
+            expiresAt,
+            // 过期账号排到后面：不是直接丢掉，凭据还能续期时仍有机会被选中。
+            expired: expiresAt > 0 && expiresAt <= Date.now() + 60_000,
+            preferred: account.preferred === true,
+            enabled: true,
+          })
+        } catch { /* 换个账号就是了 */ }
+      }
     }
+    // 排序（稳定）：用户指定的首选 > 未过期 > 原顺序。
+    // 之前完全是 state.json 顺序，谁先登录谁永远打头，于是「默认总是国际端账号」。
+    rows.sort((a, b) => {
+      if (a.preferred !== b.preferred) return a.preferred ? -1 : 1
+      if (a.expired !== b.expired) return a.expired ? 1 : -1
+      return 0
+    })
+    wbPoolCache = { sig, at: Date.now(), rows }
     return rows
   }
-  // ── WorkBuddy 双渠道（v0.9.9 PC 端分离）─────────────────────────────────────
-  // wbai        ：固定凭据直连 + 账号池轮转（mode:'pool'）。多账号按账号隔离
-  //               冷却，A 撞 11140/429/6004 只锁 A，B 继续可用。PC/手机通用。
+  // ── WorkBuddy 渠道（v0.9.9 PC 端分离 / v0.9.17 站点分离）───────────────────
+  // wbai / wbai-cn / wbai-intl：固定凭据直连 + 账号池轮转（mode:'pool'）。
+  //   站点是**凭据级**属性（`.ai` 国际版 / `.cn` 国内版），两站的模型目录、
+  //   额度、风控完全独立。v0.9.17 起按池里实际存在的站点决定注册几个渠道：
+  //   单站 → 一个 `wbai`（名字带站点后缀）；双站 → `wbai`（兼容老会话，
+  //   不进选择器）+ `wbai-cn` + `wbai-intl`。选择器里一眼能分清，不用猜。
   // wbai-desktop：桌面端 wbipc 单账号（mode:'desktop'）。桌面端在跑才可用，
-  //               与 wbai 完全独立——两边各自的模型目录、会话、冷却互不影响。
-  // 单凭据视图 resolveWorkBuddyCredential 兼容保留（设置页/旧调用方）。
-  const workBuddyChannel = createWorkBuddyChannel({
+  //   与池渠道完全独立——两边各自的模型目录、会话、冷却互不影响。
+  // 每个池渠道各自持有按站过滤的 resolvePool/resolveCredential + 独立目录缓存
+  // + 独立冷却表：同一份代码在 PC 与手机上行为一致。
+  const makePoolChannel = ({ provider, label, site, hideModels }) => createWorkBuddyChannel({
     logger,
-    resolveCredential: resolveWorkBuddyCredential,
-    resolvePool: resolveWorkBuddyPool,
     mode: 'pool',
+    label,
+    hideFromPicker: hideModels === true,
+    // 目录/单凭据视图必须锁在本站：否则 `wbai-cn` 会拿国际版的凭据去读模型
+    // 目录，出现「点国内版分组却列出国际版模型」这种更隐蔽的错位。
+    resolveCredential: async () => {
+      const pool = await resolveWorkBuddyPool()
+      const row = site === '' ? pool[0] : pool.find(entry => entry.site === site)
+      return row?.credential
+    },
+    resolvePool: async () => {
+      const pool = await resolveWorkBuddyPool()
+      return site === '' ? pool : pool.filter(entry => entry.site === site)
+    },
+  })
+  // 默认实例：站点信息还没算出来时满足面板/旧调用方（注册时会换成按站实例）。
+  let workBuddyChannel = makePoolChannel({
+    provider: WORKBUDDY_PROVIDER,
+    label: WORKBUDDY_LABEL,
+    site: '',
+    hideModels: false,
   })
   const workBuddyDesktopChannel = createWorkBuddyChannel({
     logger,
     resolveCredential: resolveWorkBuddyCredential,
     mode: 'desktop',
+    label: WORKBUDDY_DESKTOP_LABEL,
   })
+  /** 当前实际注册的池渠道（面板/诊断展示用）：provider / 显示名 / 站点。 */
+  let registeredPool = []
+  /** 已注册渠道实例（provider → channel），面板据此读每个分组的模型数。 */
+  const registeredChannels = new Map()
 
   ctx.inject(['llm'], scoped => {
     const llm = scoped.llm
@@ -810,30 +985,118 @@ export function apply(ctx) {
       }
     }, 'dsh-codearts-checkin: kilo direct adapter')
 
-    // ── WorkBuddy 双渠道注册（v0.9.9 PC 端分离）─────────────────────────────
-    // wbai（池直连）：只要本设备登录了 WorkBuddy 账号就注册——凭据直连不依赖
-    //   桌面端，PC 与手机同一套逻辑，多账号轮转 + 按账号冷却隔离。
-    // wbai-desktop（桌面 wbipc）：桌面端在跑才注册，走桌面登录的单账号。
-    // 两个渠道完全独立：模型目录分开缓存、冷却各自记账，任一失败不影响另一个。
+    // ── WorkBuddy 渠道注册（池渠道按站点 + 桌面渠道）─────────────────────────
+    // 池渠道：只要本设备登录了 WorkBuddy 账号就注册——凭据直连不依赖桌面端，
+    //   PC 与手机同一套逻辑，多账号轮转 + 按账号冷却隔离。
+    // 桌面渠道：桌面端在跑才注册，走桌面登录的单账号。
     scoped.effect(() => {
-      const disposables = []
+      const poolDisposables = []
+      const desktopDisposables = []
       let cancelled = false
+      let registered = false
+      let healTried = false
+      /** 上次注册的站点签名：没变就不重注册（重注册会丢冷却表）。 */
+      let registeredSig = ''
 
-      // wbai：账号池直连（有启用账号即注册）
-      void (async () => {
-        try {
+      /**
+       * 池里实际能解析出凭据的站点集合。
+       *
+       * 正常情况直接看池里的 `site`（凭据 domain 推出）；池读不到时（手机端
+       * 只有 ctx.credentials、没有 state.json 明文）退回单凭据的 domain——
+       * 否则手机端永远显示不带站点的「在线模型」，等于没修。
+       */
+      const detectSites = async () => {
+        const sites = new Set()
+        const pool = await resolveWorkBuddyPool().catch(() => [])
+        for (const row of pool) if (typeof row.site === 'string' && row.site !== '') sites.add(row.site)
+        if (sites.size === 0) {
           const credential = await resolveWorkBuddyCredential().catch(() => undefined)
-          if (cancelled) return
-          if (credential === undefined) {
-            logger.info?.('dsh-codearts-checkin: 本设备未登录 WorkBuddy 账号，跳过 wbai 池渠道')
-            return
-          }
-          disposables.push(llm.registerAdapter([WORKBUDDY_PROVIDER], workBuddyChannel.adapter))
-          logger.info?.(`dsh-codearts-checkin: WorkBuddy 池渠道 registered as ${WORKBUDDY_PROVIDER}（直连 + 账号轮转）`)
-        } catch (error) {
-          logger.warn?.(`dsh-codearts-checkin: wbai 渠道注册失败（不影响其它渠道）：${error?.message ?? error}`)
+          const label = siteLabel(credential?.domain)
+          if (label !== '') sites.add(label)
         }
-      })()
+        return sites
+      }
+
+      /** 释放池渠道（桌面渠道单独一份，不能跟着一起掉）。 */
+      const releasePool = () => {
+        for (const dispose of poolDisposables.splice(0)) {
+          try { dispose?.() } catch { /* 已释放 */ }
+        }
+        registeredChannels.clear()
+        registered = false
+      }
+
+      // 可重复调用的注册函数：自愈/手动修复/启用账号后需要补注册，
+      // 否则「救回来了但渠道还是没注册」会让人以为没生效。
+      // 站点集合变化时（新登录了另一个站点的账号）会重注册以刷新选择器名字。
+      const tryRegister = async () => {
+        if (cancelled) return false
+        try {
+          let credential = await resolveWorkBuddyCredential().catch(() => undefined)
+          if (cancelled) return false
+          // 启动即自愈：条目被清掉但凭据还在时，这里直接补回，用户无感。
+          if (credential === undefined && !healTried) {
+            healTried = true
+            const healed = healFromSnapshot({ logger })
+            if (healed.restored.length > 0) {
+              credential = await resolveWorkBuddyCredential().catch(() => undefined)
+            }
+          }
+          if (credential === undefined) {
+            // 国际版（workbuddy）与国内版（buddy）同属一个模型池，两边都算。
+            const entries = [...accountsOf('workbuddy'), ...accountsOf('buddy')]
+            const disabled = entries.filter(row => row.enabled === false).length
+            // 「全部停用」最常见，要说清「凭据还在、点启用就能回来」，
+            // 否则用户会以为账号被删了。
+            const why = entries.length === 0
+              ? '本机没有登录过 WorkBuddy / CodeBuddy 账号（国际版与国内版都算同一个模型池）'
+              : disabled === entries.length
+                ? `账号池里 ${entries.length} 条腾讯系账号（国际版+国内版）全部被停用（凭据仍在，点「启用」即可恢复）`
+                : `账号池里 ${entries.length} 条腾讯系账号（停用 ${disabled} 条）都解析不出可用凭据`
+            logger.warn?.(
+              `dsh-codearts-checkin: WorkBuddy 池渠道未注册——${why}。`
+              + `若条目是被外部清掉的，请到设置页点「一键恢复」，或查 ${auditLogPath()} 的 [审计] 记录。`,
+            )
+            releasePool()
+            registeredPool = []
+            return false
+          }
+
+          const plan = planWorkBuddyProviders(await detectSites())
+          const sig = plan.map(item => `${item.provider}:${item.site}:${item.hideModels === true ? 'hidden' : 'shown'}`).join('|')
+          // 站点集合没变就不动：重复注册会清空各渠道的冷却表，
+          // 等于把「刚撞墙的账号」当健康的再打一次，只会推高风控。
+          if (registered && sig === registeredSig) return true
+
+          releasePool()
+          for (const item of plan) {
+            const channel = makePoolChannel(item)
+            poolDisposables.push(llm.registerAdapter([item.provider], channel.adapter))
+            registeredChannels.set(item.provider, channel)
+            // 面板与旧调用方读 workBuddyChannel：固定指向 `wbai` 那个实例。
+            if (item.provider === WORKBUDDY_PROVIDER) workBuddyChannel = channel
+          }
+          registered = true
+          registeredSig = sig
+          registeredPool = plan.map(item => ({
+            provider: item.provider,
+            label: item.label,
+            site: item.site,
+            picker: item.hideModels !== true,
+          }))
+          logger.info?.(
+            'dsh-codearts-checkin: WorkBuddy 池渠道已注册 '
+            + plan.map(item => `${item.provider}「${item.label}」${item.hideModels === true ? '（仅兼容，不进选择器）' : ''}`).join('、')
+            + '（凭据直连 + 账号轮转，不需要桌面端）',
+          )
+          return true
+        } catch (error) {
+          logger.warn?.(`dsh-codearts-checkin: WorkBuddy 池渠道注册失败（不影响其它渠道）：${error?.message ?? error}`)
+        }
+        return registered
+      }
+      ensureWbai = tryRegister
+      void tryRegister()
 
       // wbai-desktop：桌面端 wbipc（桌面在跑才注册，保持原有闸门行为）
       void probeDesktop().then(desktop => {
@@ -843,7 +1106,7 @@ export function apply(ctx) {
           return
         }
         try {
-          disposables.push(llm.registerAdapter([WORKBUDDY_DESKTOP_PROVIDER], workBuddyDesktopChannel.adapter))
+          desktopDisposables.push(llm.registerAdapter([WORKBUDDY_DESKTOP_PROVIDER], workBuddyDesktopChannel.adapter))
           logger.info?.(`dsh-codearts-checkin: WorkBuddy 桌面渠道 registered as ${WORKBUDDY_DESKTOP_PROVIDER}（wbipc 单账号）`)
         } catch (error) {
           logger.warn?.(`dsh-codearts-checkin: wbai-desktop 渠道注册失败（不影响 wbai）：${error?.message ?? error}`)
@@ -852,7 +1115,8 @@ export function apply(ctx) {
 
       return () => {
         cancelled = true
-        for (const dispose of disposables) {
+        releasePool()
+        for (const dispose of desktopDisposables.splice(0)) {
           try { dispose?.() } catch { /* 已释放 */ }
         }
       }
@@ -991,6 +1255,7 @@ export function apply(ctx) {
                 transport: 'none',
                 loggedIn: false,
                 models: [],
+                diagnosis: diagnoseWorkBuddy(),
                 message: '未检测到 WorkBuddy 桌面端，本设备也未登录 WorkBuddy 账号。请在设置页添加一个 WorkBuddy 账号后即可用直连模式（手机端）',
               })
               return
@@ -1021,10 +1286,25 @@ export function apply(ctx) {
             return {
               accountId: row.accountId,
               nickname: row.nickname,
+              // 站点：面板按它分组显示「哪些账号属于国内版 / 国际版」。
+              site: row.site ?? '',
+              provider: row.provider ?? '',
+              preferred: row.preferred === true,
               restriction: view?.restriction ?? { active: false, remainingMs: 0, until: null },
               quota: view?.quota ?? { active: false, remainingMs: 0 },
             }
           })
+          // v0.9.17：实际注册了哪几个渠道分组（选择器里显示的就是这些名字）。
+          // 双站时 `wbai` 只是兼容别名（picker:false），不参与展示。
+          const groups = []
+          for (const item of registeredPool) {
+            const channel = registeredChannels.get(item.provider)
+            let count = 0
+            if (channel !== undefined) {
+              try { count = (await channel.runtime.models()).length } catch { /* 目录读不到按 0 */ }
+            }
+            groups.push({ ...item, models: count })
+          }
           json(res, 200, {
             provider: WORKBUDDY_PROVIDER,
             desktop,
@@ -1044,8 +1324,43 @@ export function apply(ctx) {
               cooldown: desktopCooldown,
             },
             pool: poolView,
+            groups,
             models,
+            diagnosis: diagnoseWorkBuddy(),
           })
+          return
+        }
+
+        // ── 账号池自愈：一键恢复账号条目 / 从本机备份恢复凭据 ──────────────
+        // 只在用户显式点击时执行；'backup' 会把旧密钥写回凭据文件，属于高风险动作，
+        // 所以必须由面板按钮触发，绝不在后台自动跑。
+        if (req.method === 'POST' && route === '/workbuddy/repair') {
+          const body = await readJson(req)
+          const action = body?.action === 'backup' ? 'backup' : 'heal'
+          try {
+            let result
+            if (action === 'backup') {
+              const restored = restoreCredentialsFromBackup({ logger })
+              // 凭据回来了，条目可能还是缺的：接着补结构。
+              const healed = healFromSnapshot({ logger })
+              result = {
+                credentials: { restored: restored.restored, failed: restored.failed, backupFile: restored.backupFile },
+                accounts: healed,
+              }
+            } else {
+              result = healFromSnapshot({ logger })
+            }
+            const wbUsable = accountsOf('workbuddy').some(row => row.enabled !== false)
+            const registered = wbUsable ? (await (ensureWbai?.() ?? false)) === true : false
+            invalidateStatusCache()
+            logger.warn?.(
+              `dsh-codearts-checkin: [自愈] 手动修复 ${action}：`
+              + `渠道${registered ? '已注册' : '仍未注册（池里没有可用账号）'}`,
+            )
+            json(res, 200, { ok: true, action, result, registered, diagnosis: diagnoseWorkBuddy(), diagnosisAll: diagnoseAll() })
+          } catch (error) {
+            json(res, 500, { ok: false, action, error: String(error?.message ?? error), diagnosis: diagnoseWorkBuddy(), diagnosisAll: diagnoseAll() })
+          }
           return
         }
         if (req.method === 'POST' && route === '/workbuddy/refresh') {
@@ -1168,6 +1483,26 @@ export function apply(ctx) {
           return
         }
 
+        // ── 设为首选：渠道内默认账号不再由「谁先登录」决定 ──────────────────
+        if (req.method === 'POST' && route === '/accounts/prefer') {
+          const body = await readJson(req)
+          const channel = typeof body.channel === 'string' ? body.channel : ''
+          const accountId = typeof body.accountId === 'string' ? body.accountId : ''
+          if (channel === '' || accountId === '') {
+            json(res, 400, { error: 'channel 与 accountId 必填' })
+            return
+          }
+          try {
+            const result = setPreferredAccount(channel, accountId)
+            invalidateStatusCache()
+            logger.info?.(`dsh-codearts-checkin: 首选账号 ${channel}/${accountId}`)
+            json(res, 200, { ok: true, ...result, state: await collectStatus(deps) })
+          } catch (error) {
+            json(res, 400, { error: String(error?.message ?? error) })
+          }
+          return
+        }
+
         if (req.method === 'POST' && route === '/accounts/toggle') {
           const body = await readJson(req)
           const channel = typeof body.channel === 'string' ? body.channel : ''
@@ -1178,7 +1513,35 @@ export function apply(ctx) {
           }
           const result = setAccountEnabled(channel, accountId, body.enabled === true)
           invalidateStatusCache()
+          // 停用后再启用：渠道可能因为启动时无可用账号而没注册过，这里补一次。
+          // 国内版（buddy）也喂 wbai 池，重新启用时同样要补注册。
+          if ((channel === 'workbuddy' || channel === 'buddy') && result.enabled === true) void ensureWbai?.()
           logger.info?.(`dsh-codearts-checkin: ${result.enabled ? '启用' : '停用'}账号 ${channel}/${accountId}`)
+
+          // 把「最后一个可用账号被停用」说清楚：模型渠道会整组从选择器消失，
+          // 以前这件事完全静默，用户只看到模型列表突然少了一块。
+          if (result.enabled === false) {
+            // 国际版与国内版共用一个模型池：停用一侧时另一侧可能还活着。
+            const rows = channel === 'workbuddy'
+              ? [...accountsOf('workbuddy'), ...accountsOf('buddy')]
+              : accountsOf(channel)
+            const stillUsable = rows.filter(row => row.enabled !== false).length
+            if (stillUsable === 0) {
+              const label = channelById(channel)?.name ?? channel
+              logger.warn?.(
+                `dsh-codearts-checkin: ${label} 已无启用账号（${rows.length} 条全部停用），`
+                + `${channel === 'workbuddy' ? 'wbai 模型渠道会从选择器消失' : '该渠道不再参与模型'}；`
+                + '需要时点「启用」即可恢复，账号与凭据都没有被删除。',
+              )
+              json(res, 200, {
+                ok: true,
+                ...result,
+                warning: `${label} 已没有启用的账号，模型选择器里不会再出现它的模型（账号和凭据都还在，点「启用」即可恢复）。`,
+                state: await collectStatus(deps),
+              })
+              return
+            }
+          }
           json(res, 200, { ok: true, ...result, state: await collectStatus(deps) })
           return
         }
@@ -1292,6 +1655,9 @@ export function apply(ctx) {
                 })
               }
               invalidateStatusCache()
+              // 启动时没有可用账号 → wbai 未注册；这里登录成功，立即补注册，
+              // 否则用户得重启 DSH 才能在选择器里看到模型。
+              if (channel === 'workbuddy' || channel === 'buddy') void ensureWbai?.()
               logger.info?.(`dsh-codearts-checkin: 已添加账号 ${channel}/${accountId}`)
             })
             .catch(error => {

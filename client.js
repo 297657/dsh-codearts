@@ -105,6 +105,19 @@ window.__ModuleLoader__.load({
     }
 
     /** 账号行的次要信息：连续天数、本次领取、累计领取。 */
+    /**
+     * WorkBuddy 渠道分组文案（v0.9.17）。
+     *
+     * 国内版与国际版现在是各自独立的渠道，模型选择器里显示的就是这些渠道名。
+     * 面板必须用同一份名字，否则「面板说国内版、选择器里仍分不出来」还是同一个坑。
+     * `picker === false` 的是兼容别名（老会话的 `wbai/xxx`），不参与展示。
+     */
+    function wbGroupsText(wb) {
+      const groups = (wb?.groups ?? []).filter(row => row.picker !== false)
+      if (groups.length === 0) return ''
+      return groups.map(row => `「${row.label}」${row.models} 个模型`).join('、')
+    }
+
     function detailOf(row) {
       const parts = []
       if (typeof row.streakDays === 'number' && row.streakDays > 0) parts.push(`连续 ${row.streakDays} 天`)
@@ -306,6 +319,12 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'dcs_who' },
                   h('b', null,
                     row.nickname || '未命名账号',
+                    // 站点徽章：同一个账号体系在国内端 / 国际端是两个站点，
+                    // 模型与额度互不相通。停用国际端后「模型整组消失」的原因
+                    // 就在这里，所以必须显示在账号本身上。
+                    typeof row.site === 'string' && row.site !== ''
+                      ? h('span', { className: 'dcs_dup', title: row.siteHost || '' }, row.site)
+                      : null,
                     row.duplicateOf === undefined
                       ? null
                       : h('span', { className: 'dcs_dup' }, '同一账号')),
@@ -314,6 +333,7 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'dcs_msg' },
                   row.message ?? '',
                   row.enabled === false ? h('span', { className: 'dcs_off' }, '已停用') : null,
+                  row.preferred === true ? h('span', { className: 'dcs_dup' }, '首选') : null,
                   detail ? h('div', { className: 'dcs_dim' }, detail) : null,
                   creditLine(row) === '' ? null : h('div', { className: 'dcs_dim' }, creditLine(row)),
                   packageLine(row) === '' ? null : h('div', { className: 'dcs_dim' }, `积分包：${packageLine(row)}`),
@@ -327,6 +347,14 @@ window.__ModuleLoader__.load({
                     ? h('div', { className: 'dcs_dim' }, row.warning)
                     : null),
                 h('div', { className: 'dcs_rowacts' },
+                  // 首选对三家渠道都生效：它决定「默认先用哪个账号」。
+                  row.preferred !== true
+                    ? h('button', {
+                      type: 'button', className: 'dcs_btn ghost',
+                      disabled: busy || row.enabled === false,
+                      onClick: () => onAct('prefer', channel, row),
+                    }, '设为首选')
+                    : null,
                   h('button', {
                     type: 'button', className: 'dcs_btn ghost',
                     disabled: busy,
@@ -369,6 +397,9 @@ window.__ModuleLoader__.load({
       const [queue, setQueue] = useState(null)
       // WorkBuddy 模型渠道：桌面端是否在跑、wbipc 能读到几个模型。
       const [wb, setWb] = useState(null)
+      // 账号池自愈：池为空时给出一键恢复入口，而不是让人对着空列表猜。
+      const [repairing, setRepairing] = useState('')
+      const [repairMsg, setRepairMsg] = useState('')
       // v0.9.8：更新提示 / 冷却可视化 / 被拒日志排障（都只读，失败静默）
       const [update, setUpdate] = useState(null)
       const [checkingUpdate, setCheckingUpdate] = useState(false)
@@ -405,6 +436,39 @@ window.__ModuleLoader__.load({
       }, [])
 
       useEffect(() => { void loadWorkBuddy() }, [loadWorkBuddy])
+
+      /**
+       * 一键自愈：'heal' 用审计快照补账号条目，'backup' 从本机备份恢复凭据引用。
+       * 两者都会在宿主侧重注册渠道，所以成功后刷新一次状态就能看到模型。
+       */
+      const repairPool = useCallback(async action => {
+        setRepairing(action)
+        setRepairMsg('')
+        try {
+          const res = await api('/workbuddy/repair', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action }),
+            timeout: 30_000,
+          })
+          const accounts = res?.result?.accounts?.restored ?? res?.result?.restored ?? []
+          const creds = res?.result?.credentials?.restored ?? []
+          const failed = res?.result?.credentials?.failed ?? res?.result?.failed ?? []
+          const parts = []
+          if (accounts.length > 0) parts.push(`账号条目 ${accounts.length} 条`)
+          if (creds.length > 0) parts.push(`凭据引用 ${creds.length} 条`)
+          if (res?.registered === true) parts.push('渠道已重新注册')
+          setRepairMsg(parts.length > 0
+            ? `已恢复 ${parts.join('、')}。回模型选择器看看 WorkBuddy 的模型是否出现。`
+            : `没能自动恢复：${failed[0]?.error ?? res?.diagnosis?.guidance ?? '请重新登录一次（不需要桌面端）。'}`)
+          await loadWorkBuddy()
+          await load(true)
+        } catch (error) {
+          setRepairMsg(`修复失败：${String(error?.message ?? error)}`)
+        } finally {
+          setRepairing('')
+        }
+      }, [load, loadWorkBuddy])
 
       /** 进设置页自动查一次更新（宿主侧缓存 10 分钟）；失败静默，不影响签到。 */
       const loadUpdate = useCallback(async force => {
@@ -528,17 +592,30 @@ window.__ModuleLoader__.load({
         setError(null)
         setNotice('')
         try {
-          const res = await api(kind === 'remove' ? '/accounts/remove' : '/accounts/toggle', {
+          const res = await api(kind === 'remove'
+            ? '/accounts/remove'
+            : kind === 'prefer' ? '/accounts/prefer' : '/accounts/toggle', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(kind === 'remove'
               ? { channel: channel.id, accountId: row.id }
-              : { channel: channel.id, accountId: row.id, enabled: row.enabled === false }),
+              : kind === 'prefer'
+                ? { channel: channel.id, accountId: row.id }
+                : { channel: channel.id, accountId: row.id, enabled: row.enabled === false }),
             timeout: 120_000,
           })
           if (res?.state) setState(res.state)
           else await load()
-          setNotice(kind === 'remove' ? `已退出「${name}」` : `已${row.enabled === false ? '启用' : '停用'}「${name}」`)
+          // 服务端把「停用的是最后一个启用账号」这件事说清楚了，直接透出来，
+          // 否则用户只会发现模型选择器里少了一整组，却不知道为什么。
+          if (typeof res?.warning === 'string' && res.warning !== '') setNotice(res.warning)
+          else {
+            setNotice(kind === 'remove'
+              ? `已退出「${name}」`
+              : kind === 'prefer'
+                ? `已把「${name}」设为首选`
+                : `已${row.enabled === false ? '启用' : '停用'}「${name}」`)
+          }
         } catch (e) {
           setError(String(e?.message ?? e))
         } finally {
@@ -678,10 +755,41 @@ window.__ModuleLoader__.load({
           h('p', { className: 'dcs_note' },
             wb === null
               ? '模型渠道：CodeArts 为「devcloud」；WorkBuddy 状态检查中…'
-              : wb.desktop?.running !== true
-                ? '模型渠道：CodeArts 为「devcloud」；WorkBuddy 桌面端未运行，其在线模型暂不进选择器（启动桌面端后点「刷新」）。'
-                : `模型渠道：CodeArts 为「devcloud」；WorkBuddy 为「${wb.provider}」，已读到 ${wb.models?.length ?? 0} 个在线模型`
-                  + `${wb.loggedIn === false ? '（桌面端尚未登录，先登录 WorkBuddy）' : ''}。`)),
+              : wb.diagnosis?.poolEmpty === true && wb.desktopChannel?.available !== true
+                ? 'WorkBuddy 渠道未注册：本机账号池里没有可用账号，模型选择器里不会出现它。'
+                : wbGroupsText(wb) !== ''
+                  // 分组名与选择器完全一致：国内版/国际版各自一个渠道，不再共用一个名字。
+                  ? `模型渠道：CodeArts 为「devcloud」；WorkBuddy 在模型选择器里显示为 ${wbGroupsText(wb)}（${wb.transport === 'direct' ? '凭据直连，不需要桌面端' : '桌面端通道'}）`
+                  : (wb.models?.length ?? 0) > 0
+                    ? `模型渠道：CodeArts 为「devcloud」；WorkBuddy 为「${wb.provider}」，已读到 ${wb.models.length} 个在线模型（${wb.transport === 'direct' ? '凭据直连，不需要桌面端' : '桌面端通道'}）`
+                    : '模型渠道：CodeArts 为「devcloud」；WorkBuddy 暂时没读到可用模型（可点下方按钮重试或恢复账号）'),
+
+          // 池为空的保底入口：能自动救的直接给按钮，救不了的明确说下一步。
+          // 桌面端通道可用时不弹这段，避免把「桌面端能用」误报成故障。
+          wb?.diagnosis?.poolEmpty === true && wb.desktopChannel?.available !== true
+            ? h('div', null,
+              (wb.diagnosis.reasons ?? []).map((text, i) => h('p', { key: `r${i}`, className: 'dcs_note dcs_err' }, text)),
+              // 站点分布：国际版与国内版同池，说明现在靠哪一侧、停用一侧为何不致命。
+              typeof wb.diagnosis.siteNote === 'string' && wb.diagnosis.siteNote !== ''
+                ? h('p', { className: 'dcs_note dcs_dim' }, wb.diagnosis.siteNote)
+                : null,
+              h('div', { className: 'dcs_actions' },
+                (wb.diagnosis.restorableFromSnapshot ?? []).length > 0
+                  ? h('button', {
+                    type: 'button', className: 'dcs_btn primary', disabled: repairing !== '',
+                    onClick: () => { void repairPool('heal') },
+                  }, repairing === 'heal' ? '恢复中…' : '一键恢复账号条目')
+                  : null,
+                (wb.diagnosis.backups ?? []).length > 0
+                  ? h('button', {
+                    type: 'button', className: 'dcs_btn', disabled: repairing !== '',
+                    onClick: () => { void repairPool('backup') },
+                  }, repairing === 'backup' ? '恢复中…' : '从本机备份恢复凭据')
+                  : null,
+                h('span', { className: 'dcs_dim' },
+                  '都没有？到下面 WorkBuddy 卡片点「添加账号」重新登录，一次授权即可，不需要桌面端。')),
+              repairMsg === '' ? null : h('p', { className: 'dcs_note' }, repairMsg))
+            : null),
 
         // v0.9.8：冷却可视化。只展示本机内存状态，不打上游、不触发探测。
         (wb?.cooldown?.restriction?.active || wb?.cooldown?.quota?.active)
