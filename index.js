@@ -21,7 +21,7 @@
 import { randomBytes, createHash } from 'node:crypto'
 import { statSync } from 'node:fs'
 
-import { CHANNELS, channelById, accountsOf, readCredential, resolveCredential, siteLabel, statePath, credentialsPath } from './lib/credentials.js'
+import { CHANNELS, channelById, accountsOf, readAccountPool, readCredential, resolveCredential, siteLabel, statePath, credentialsPath } from './lib/credentials.js'
 import { qrSvg, qrPng } from './lib/qr.js'
 import { codeArtsIdentity } from './lib/identity.js'
 import { findDuplicateAccount, markDuplicates } from './lib/duplicates.js'
@@ -401,6 +401,8 @@ async function collectStatus(deps, options = {}) {
     channel,
     account,
     status: await statusOf(channel.id, account, deps),
+    // 站点标签也要走双通道：手机端没有明文 YAML，只读文件会永远判不出站点。
+    credential: await resolveCredential(account.credentialRef, deps?.getCredentials?.()).catch(() => undefined),
   }))
 
   // ── 清理超时未完成的占位账号 ──────────────────────────────────────────────
@@ -453,11 +455,10 @@ async function collectStatus(deps, options = {}) {
   const channels = CHANNELS.map(channel => {
     const rows = queried
       .filter(item => item.channel.id === channel.id)
-      .map(({ account, status }) => {
+      .map(({ account, status, credential }) => {
         const patch = patches.find(row => row.id === account.id)?.patch
         // 站点来自凭据本身（登录时用的域名）。同一个腾讯账号在 .cn / .ai
         // 是两个独立站点，模型与额度都不相通，面板上必须能区分。
-        const credential = readCredential(account.credentialRef)
         return {
           id: account.id,
           nickname: account.nickname,
@@ -1460,29 +1461,49 @@ export function apply(ctx) {
             return
           }
 
+          // 回滚要用池里的原始记录（accountsOf 返回的是筛过字段的视图）。
+          const rawAccount = readAccountPool().find(row => row?.provider === channel && row?.id === accountId)
           const account = accountsOf(channel).find(row => row.id === accountId)
-          if (account === undefined) {
+          if (account === undefined || rawAccount === undefined) {
             json(res, 404, { error: `账号池里找不到 ${channel}/${accountId}` })
             return
           }
 
-          // 先清凭据再删池记录：凭据清不掉时整个操作中止，不留下
-          // 「账号从列表消失、凭据还躺在文件里」的不一致状态。
+          // 先删池记录、再清凭据：任何一步失败都回滚，不留下
+          // 「账号从列表消失、凭据还躺在文件里」或「记录还在、凭据已没了」的不一致状态。
           const ref = account.credentialRef
           if (typeof ref === 'string' && ref !== '') {
             if (credentials === null || credentials === undefined) {
               json(res, 503, { error: '凭据服务不可用，已中止（未删除任何内容）' })
               return
             }
+          }
+
+          let removed
+          try {
+            removed = removeAccount(channel, accountId)
+          } catch (error) {
+            json(res, 500, { error: String(error?.message ?? error) })
+            return
+          }
+
+          if (typeof ref === 'string' && ref !== '') {
             try {
               await credentials.unset(ref)
             } catch (error) {
+              // 凭据没清掉就把账号条目放回去，让用户看到真实状态，
+              // 而不是留下一份没有入口的孤儿凭据。
+              try {
+                addAccount(rawAccount)
+              } catch (restoreError) {
+                logger.warn?.(`dsh-codearts-checkin: 退出账号回滚失败 ${channel}/${accountId}：${restoreError?.message ?? restoreError}`)
+              }
+              invalidateStatusCache()
               json(res, 500, { error: `清除凭据失败：${error?.message ?? error}` })
               return
             }
           }
 
-          const removed = removeAccount(channel, accountId)
           invalidateStatusCache()
           logger.info?.(`dsh-codearts-checkin: 已退出账号 ${channel}/${accountId}`)
           json(res, 200, { ok: true, removed, state: await collectStatus(deps) })

@@ -247,3 +247,83 @@ export async function run(name) {
     rmSync(home, { recursive: true, force: true })
   }
 }
+
+/**
+ * 场景 E：退出账号时凭据清除失败 → 账号条目必须恢复原样，不能留下孤儿凭据或凭空消失。
+ */
+export async function runRemoveRollback() {
+  const home = mkdtempSync(join(tmpdir(), 'dsh-codearts-remove-rollback-'))
+  process.env.DSH_HOME = home
+  process.env.DSH_CODEARTS_AUTO_CHECKIN_DELAY_MS = '3600000'
+  mkdirSync(join(home, 'channel-pack'), { recursive: true })
+  mkdirSync(join(home, 'dsh-codearts-audit'), { recursive: true })
+
+  const old = oldCredential()
+  const row = {
+    id: 'codearts-33333333',
+    provider: 'codearts',
+    nickname: '退出回滚昵称',
+    enabled: true,
+    credentialRef: OLD_REF,
+    identityKey: ACCOUNT_ID,
+    createdAt: Date.now() - 100_000,
+  }
+  writeFileSync(join(home, 'channel-pack', 'state.json'), JSON.stringify({ accounts: [row] }, null, 2), 'utf8')
+  writeFileSync(join(home, '.credentials.yaml'), `refs:\n  ${OLD_REF}: '${JSON.stringify(old)}'\n`, 'utf8')
+
+  const store = new Map([[OLD_REF, JSON.stringify(old)]])
+  const logs = []
+  const handlerRef = { current: null }
+  const ctx = {
+    logger: {
+      info: message => logs.push(['info', String(message)]),
+      warn: message => logs.push(['warn', String(message)]),
+      error: message => logs.push(['error', String(message)]),
+    },
+    effect(fn) { fn?.(); return () => {} },
+    inject(names, callback) {
+      callback({
+        effect(fn) { fn?.(); return () => {} },
+        credentials: {
+          async set(ref, value) { store.set(ref, value) },
+          async unset() { throw new Error('模拟：凭据服务拒绝删除') },
+          async resolve(ref) {
+            const value = store.get(ref)
+            return value === undefined ? undefined : { value }
+          },
+        },
+        llm: null,
+        webServer: {
+          register({ handler }) { handlerRef.current = handler; return () => {} },
+        },
+      })
+    },
+  }
+
+  try {
+    const { apply } = await import(`../index.js?case=${Math.random().toString(36).slice(2)}`)
+    apply(ctx)
+    assert.ok(handlerRef.current, '路由应当挂载成功')
+
+    const res = fakeRes()
+    await handlerRef.current({
+      method: 'POST',
+      url: '/api/codearts-checkin/accounts/remove',
+      async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify({ channel: 'codearts', accountId: row.id })) },
+    }, res)
+
+    assert.equal(res.status, 500, '凭据清除失败应返回 500')
+    assert.match(res.body.error, /清除凭据失败/)
+
+    const state = JSON.parse(readFileSync(join(home, 'channel-pack', 'state.json'), 'utf8'))
+    assert.equal(state.accounts.length, 1, '账号条目应被恢复')
+    assert.equal(state.accounts[0].id, row.id)
+    assert.equal(state.accounts[0].credentialRef, OLD_REF, '凭据引用应原样保留')
+    assert.equal(state.accounts[0].nickname, row.nickname, '昵称应原样保留')
+    assert.equal(JSON.parse(store.get(OLD_REF)).access_key_id, 'OLD_AK', '凭据内容不应被改动')
+    console.log('PASS  E 退出账号回滚：凭据清除失败时账号条目恢复原样')
+  } finally {
+    await new Promise(resolve => setTimeout(resolve, 300))
+    rmSync(home, { recursive: true, force: true })
+  }
+}
