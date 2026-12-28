@@ -19,7 +19,7 @@
  */
 
 import { randomBytes, createHash } from 'node:crypto'
-import { statSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 
 import { CHANNELS, channelById, accountsOf, readAccountPool, readCredential, resolveCredential, siteLabel, statePath, credentialsPath } from './lib/credentials.js'
 import { qrSvg, qrPng } from './lib/qr.js'
@@ -57,6 +57,15 @@ import {
 import { startAccountAudit, auditLogPath } from './lib/account-audit.js'
 import { diagnoseWorkBuddy, diagnoseAll, healFromSnapshot, restoreCredentialsFromBackup, SUPPORTED_PROVIDERS } from './lib/self-heal.js'
 import { checkUpdate } from './lib/workbuddy-update-check.js'
+import {
+  acceptLocalPackage,
+  applyStaged,
+  downloadPackage,
+  pruneUpdates,
+  resolveSourceDir,
+  stagePackage,
+  updateDir,
+} from './lib/self-update.js'
 import { rejectionLogStatus, analyzeRejectionLog } from './lib/workbuddy-rejection-log.js'
 import { FALLBACK_IMAGE_PRICING } from './lib/image-pricing.js'
 import { KiloDirectAdapter, FREE_MODELS as KILO_FREE_MODELS, probeChat as probeKiloChat, probeCatalog as probeKiloCatalog } from './lib/kilo-direct.js'
@@ -1156,6 +1165,18 @@ export function apply(ctx) {
       }
     }
 
+    /** 读二进制请求体（本地选包上传）；超过上限直接拒绝，避免把内存吃满。 */
+    const readRawBody = async (req, limitBytes) => {
+      const chunks = []
+      let total = 0
+      for await (const chunk of req) {
+        total += chunk.length
+        if (total > limitBytes) throw new Error('请求体超过大小上限')
+        chunks.push(chunk)
+      }
+      return Buffer.concat(chunks)
+    }
+
     /** 查一次服务端的排队状态（只在用户点「检查」时调用，避免多于请求）。 */
     const probeQueue = async () => {
       const model = lastModel
@@ -1380,6 +1401,98 @@ export function apply(ctx) {
         if (req.method === 'GET' && route === '/update-check') {
           const refresh = url.searchParams.get('refresh') === '1'
           json(res, 200, await checkUpdate({ force: refresh }))
+          return
+        }
+
+        // ── 一键更新（v0.9.20）：与 dsh-boot-suite 同款，按 link: 目录安装裁剪 ──
+        // 下载 → 校验 → 落到更新目录；真正覆盖在 /update-apply，两步分开便于
+        // 「下载失败」和「安装失败」分别提示，也便于本地选包复用同一条安装路径。
+        if (req.method === 'POST' && route === '/update-download') {
+          try {
+            const release = await checkUpdate({ force: true })
+            if (release.ok !== true || release.hasUpdate !== true) {
+              json(res, 200, { ok: false, error: release.ok === true ? '当前已是最新版本' : `检查更新失败：${release.error ?? '未知'}` })
+              return
+            }
+            if (release.assetUrl === '') {
+              json(res, 200, { ok: false, error: '该版本发布缺少 dsh-codearts.zip 资产，请用「打开下载页」手动更新' })
+              return
+            }
+            const { buffer, source } = await downloadPackage({
+              url: release.assetUrl,
+              size: release.assetSize,
+              digest: release.assetDigest,
+            })
+            const accepted = acceptLocalPackage(buffer, {
+              version: release.latest,
+              size: release.assetSize,
+              digest: release.assetDigest,
+            })
+            pruneUpdates()
+            logger.info?.(`dsh-codearts-checkin: 更新包已下载 v${accepted.version}（${source}）`)
+            json(res, 200, { ok: true, ...accepted, source })
+          } catch (error) {
+            logger.warn?.(`dsh-codearts-checkin: 更新包下载失败：${error?.message ?? error}`)
+            json(res, 200, { ok: false, error: String(error?.message ?? error) })
+          }
+          return
+        }
+
+        // 本地选包：浏览器手动下好 zip 后传上来，完全不依赖宿主联网。
+        if (req.method === 'POST' && route === '/update-upload') {
+          try {
+            const version = String(url.searchParams.get('version') ?? '').replace(/^v/i, '')
+            const release = await checkUpdate({ force: true })
+            if (release.ok !== true || release.assetDigest === '') {
+              json(res, 200, { ok: false, error: '最新发布缺少官方 SHA-256 摘要，已拒绝本地安装包' })
+              return
+            }
+            if (version !== release.latest) {
+              json(res, 200, { ok: false, error: `安装包版本 v${version} 与最新发布 v${release.latest} 不一致，请确认选的是最新版` })
+              return
+            }
+            const raw = await readRawBody(req, 64 * 1024 * 1024)
+            const accepted = acceptLocalPackage(raw, {
+              version,
+              size: release.assetSize,
+              digest: release.assetDigest,
+            })
+            pruneUpdates()
+            json(res, 200, { ok: true, ...accepted, source: 'local' })
+          } catch (error) {
+            json(res, 200, { ok: false, error: String(error?.message ?? error) })
+          }
+          return
+        }
+
+        // 真正覆盖源码目录：版本、摘要再校验一次，失败不碰原目录。
+        if (req.method === 'POST' && route === '/update-apply') {
+          try {
+            const release = await checkUpdate({ force: true })
+            if (release.ok !== true) {
+              json(res, 200, { ok: false, error: `检查更新失败：${release.error ?? '未知'}` })
+              return
+            }
+            const zipFile = join(updateDir(), `${release.latest}.zip`)
+            if (!existsSync(zipFile)) {
+              json(res, 200, { ok: false, error: '安装包不存在，请先下载或选择本地安装包' })
+              return
+            }
+            const staged = stagePackage(zipFile, release.latest)
+            const targetDir = resolveSourceDir()
+            let applied
+            try {
+              applied = applyStaged(staged.root, targetDir)
+            } finally {
+              rmSync(staged.stage, { recursive: true, force: true })
+            }
+            invalidateStatusCache()
+            logger.info?.(`dsh-codearts-checkin: 已更新到 v${applied.version}，重启引擎后生效`)
+            json(res, 200, { ok: true, version: applied.version, targetDir, restartRequired: true })
+          } catch (error) {
+            logger.warn?.(`dsh-codearts-checkin: 安装更新失败：${error?.message ?? error}`)
+            json(res, 200, { ok: false, error: String(error?.message ?? error) })
+          }
           return
         }
 

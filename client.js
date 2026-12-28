@@ -404,6 +404,9 @@ window.__ModuleLoader__.load({
       const [update, setUpdate] = useState(null)
       const [checkingUpdate, setCheckingUpdate] = useState(false)
       const [showPhoneCmd, setShowPhoneCmd] = useState(false)
+      // v0.9.20：一键更新（与 dsh-boot-suite 同款）——下载、校验、覆盖、提示重启。
+      const [updating, setUpdating] = useState(false)
+      const [updateMsg, setUpdateMsg] = useState('')
       const [rejection, setRejection] = useState(null)
       const [analysis, setAnalysis] = useState(null)
       const [analyzing, setAnalyzing] = useState(false)
@@ -483,6 +486,65 @@ window.__ModuleLoader__.load({
       }, [])
 
       useEffect(() => { void loadUpdate(false) }, [loadUpdate])
+
+      /**
+       * 一键更新（v0.9.20）：下载 → 校验 → 覆盖源码目录 → 提示重启引擎。
+       *
+       * 本插件是 link: 目录安装，覆盖源码就等于更新完成，不需要外部更新器；
+       * 但运行中的引擎已经把旧模块加载进内存，所以必须重启才生效。
+       */
+      const runUpdate = useCallback(async () => {
+        if (updating || !update?.latest) return
+        setUpdating(true)
+        setUpdateMsg(`正在下载 v${update.latest}…（镜像优先，失败自动换源）`)
+        try {
+          const downloaded = await api('/update-download', { method: 'POST', timeout: 180_000 })
+          if (downloaded?.ok !== true) throw new Error(downloaded?.error || '下载失败')
+          setUpdateMsg(`已下载 v${downloaded.version}（${Math.round((downloaded.size ?? 0) / 1024)} KB），正在安装…`)
+          const applied = await api('/update-apply', { method: 'POST', timeout: 120_000 })
+          if (applied?.ok !== true) throw new Error(applied?.error || '安装失败')
+          setUpdateMsg(`已更新到 v${applied.version}。请到 设置 › 本机引擎 › 重启引擎，新版本才会生效。`)
+          setUpdate(current => (current ? { ...current, hasUpdate: false, latest: applied.version } : current))
+        } catch (error) {
+          setUpdateMsg(`更新失败：${String(error?.message ?? error)}。可以点「打开下载页」手动下载，再用「选择安装包」。`)
+        } finally {
+          setUpdating(false)
+        }
+      }, [update, updating])
+
+      /** 浏览器手动下好 zip 后从本地选：完全不依赖宿主联网。 */
+      const pickLocalPackage = useCallback(async () => {
+        if (updating || !update?.latest) return
+        const input = document.createElement('input')
+        input.type = 'file'
+        input.accept = '.zip'
+        input.onchange = async () => {
+          const file = input.files?.[0]
+          if (!file) return
+          setUpdating(true)
+          setUpdateMsg('正在读取本地安装包…')
+          try {
+            const buffer = await file.arrayBuffer()
+            const uploaded = await api(`/update-upload?version=${encodeURIComponent(update.latest)}`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/octet-stream' },
+              body: buffer,
+              timeout: 120_000,
+            })
+            if (uploaded?.ok !== true) throw new Error(uploaded?.error || '安装包无效')
+            setUpdateMsg(`已载入 v${uploaded.version}，正在安装…`)
+            const applied = await api('/update-apply', { method: 'POST', timeout: 120_000 })
+            if (applied?.ok !== true) throw new Error(applied?.error || '安装失败')
+            setUpdateMsg(`已更新到 v${applied.version}。请到 设置 › 本机引擎 › 重启引擎，新版本才会生效。`)
+            setUpdate(current => (current ? { ...current, hasUpdate: false, latest: applied.version } : current))
+          } catch (error) {
+            setUpdateMsg(`本地安装失败：${String(error?.message ?? error)}`)
+          } finally {
+            setUpdating(false)
+          }
+        }
+        input.click()
+      }, [update, updating])
 
       /** 被拒日志只是排障材料：读状态与离线分析都不发上游请求。 */
       const loadRejection = useCallback(async () => {
@@ -739,15 +801,31 @@ window.__ModuleLoader__.load({
               h('a', { className: 'dcs_link', href: qr.url, target: '_blank', rel: 'noreferrer' }, qr.url)))
           : null,
 
-        // 更新横幅：link: 安装不会有 DSH 原生提示，这里自己问 GitHub latest release
+        // 更新横幅：link: 安装不会有 DSH 原生提示，这里自己问 GitHub latest release。
+        // v0.9.20 起与 dsh-boot-suite 同款：一键下载、校验、覆盖，不再只给下载页。
         update?.ok === true && update.hasUpdate
           ? h('div', { className: 'dcs_panel dcs_upd' },
             h('p', { className: 'dcs_updtitle' }, `有新版本 v${update.latest}（当前 v${update.current}）`),
-            h('p', { className: 'dcs_note' }, update.publishedAt ? `发布于 ${update.publishedAt}。桌面端可从下载页取新源码；手机端执行下面的命令后重启本机引擎。` : '桌面端可从下载页取新源码；手机端执行下面的命令后重启本机引擎。'),
+            h('p', { className: 'dcs_note' }, update.publishedAt ? `发布于 ${update.publishedAt}。点「立即更新」会自动下载、校验并覆盖源码，完成后重启引擎即可生效。` : '点「立即更新」会自动下载、校验并覆盖源码，完成后重启引擎即可生效。'),
             h('div', { className: 'dcs_row' },
+              h('button', {
+                type: 'button',
+                className: 'dcs_btn',
+                disabled: updating,
+                onClick: () => { void runUpdate() },
+              }, updating ? '更新中…' : '立即更新'),
+              h('button', {
+                type: 'button',
+                className: 'dcs_btn ghost',
+                disabled: updating,
+                onClick: () => { void pickLocalPackage() },
+              }, '选择安装包'),
               update.url ? h('a', { className: 'dcs_link', href: update.url, target: '_blank', rel: 'noreferrer' }, '打开下载页') : null,
               h('button', { type: 'button', className: 'dcs_btn ghost', onClick: () => setShowPhoneCmd(value => !value) }, showPhoneCmd ? '收起手机命令' : '手机更新命令')),
             showPhoneCmd ? h('pre', { className: 'dcs_cmd' }, PHONE_UPDATE_CMD) : null)
+          : null,
+        updateMsg !== ''
+          ? h('p', { className: `dcs_note ${updateMsg.startsWith('更新失败') || updateMsg.startsWith('本地安装失败') ? 'dcs_warn' : ''}` }, updateMsg)
           : null,
 
         // 模型渠道：CodeArts 走 devcloud，WorkBuddy 走 wbai（别名避开 OFM 的渠道黑名单）
