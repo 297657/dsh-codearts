@@ -274,6 +274,12 @@ function identityOfAccount(account) {
   return codeArtsIdentity(readCredential(account.credentialRef))
 }
 
+/** 判重兜底走双通道：手机端凭据只在宿主服务里，没有明文 YAML。 */
+async function identityOfAccountResolved(account, deps) {
+  if (typeof account?.credentialRef !== 'string') return undefined
+  return codeArtsIdentity(await resolveCredential(account.credentialRef, deps?.getCredentials?.()))
+}
+
 async function statusOf(provider, account, deps) {
   const channel = channelById(provider)
   if (channel === undefined) return { state: 'error', message: `未知渠道 ${provider}` }
@@ -1622,14 +1628,63 @@ export function apply(ctx) {
                   selfId: accountId,
                   identityOf: identityOfAccount,
                 })
-                if (clash !== undefined) {
-                  try { removeAccount(channel, accountId) } catch { /* 已经不在了 */ }
+                let resolvedClash = clash
+                if (resolvedClash === undefined && identity !== undefined) {
+                  // 手机端没有明文 YAML，老账号的 identityKey 可能为空：现读宿主凭据服务兜底。
+                  for (const row of accountsOf('codearts')) {
+                    if (row.id === accountId || row.identityKey === identity.key) continue
+                    const previousIdentity = await identityOfAccountResolved(row, deps)
+                    if (previousIdentity?.key === identity.key) {
+                      resolvedClash = row
+                      break
+                    }
+                  }
+                }
+                if (resolvedClash !== undefined) {
+                  const clash = resolvedClash
+                  // 浏览器里已登录同一个华为云账号时，授权会静默复用当前登录态、
+                  // 签发一份新的临时 AK/SK。以前这里直接撤掉占位账号，网页端却
+                  // 已经显示「登录成功」：用户退出旧账号后想重新登录，就会看到
+                  // 「网页成功、插件没反应」，新凭据也被白白丢掉。
+                  // 现在把新凭据写回已有同身份账号的凭据引用（id / ref / 启停 /
+                  // 首选都不变），既刷新了凭据，也不会造成重复行或额度翻倍。
                   const who = clash.nickname || clash.id
+                  const credentialText = await credentials.resolve(clash.credentialRef).catch(() => undefined)
+                  const previousText = typeof credentialText === 'string' ? credentialText : credentialText?.value
+                    ?? readCredential(clash.credentialRef)
+                    ?? undefined
+                  let credentialWritten = false
+                  try {
+                    await credentials.set(clash.credentialRef, result.serialized)
+                    credentialWritten = true
+                    const updated = updateAccount(clash.id, {
+                      ...(identity?.name ? { nickname: identity.name } : {}),
+                      identityKey: identity?.key,
+                      expiresAt: result.expiresAt,
+                      refreshable: result.refreshable,
+                      pending: false,
+                    })
+                    if (!updated) throw new Error(`账号池里的 ${clash.id} 已不存在`)
+                  } catch (error) {
+                    if (credentialWritten) {
+                      try {
+                        if (previousText === undefined) await credentials.unset(clash.credentialRef)
+                        else await credentials.set(clash.credentialRef, previousText)
+                      } catch { /* 回滚失败时保留原错误，由日志暴露 */ }
+                    }
+                    throw error
+                  }
+                  try { removeAccount(channel, accountId) } catch { /* 已经不在了 */ }
+                  invalidateStatusCache()
+                  clearNotices(channel)
                   pushNotice(channel,
-                    `这个华为云账号已经添加过（${who}），没有重复添加。`
-                    + '要添加另一个华为云账号，请先在浏览器里退出华为云登录（或用无痕窗口）再点「添加账号」。',
-                    'warn')
-                  throw new Error(`重复账号：${identity.name || identity.key}`)
+                    `当前浏览器登录的是已添加的华为云账号「${who}」，`
+                    + '已用这次登录的新凭据刷新它，没有重复添加。'
+                    + '如果要添加的是另一个华为云账号，请先在浏览器退出华为云登录'
+                    + '（或用无痕窗口）再点「添加账号」。',
+                    'info')
+                  logger.info?.(`dsh-codearts-checkin: 已用新登录刷新同身份账号 ${channel}/${clash.id}`)
+                  return
                 }
                 await credentials.set(refName, result.serialized)
                 updateAccount(accountId, {
