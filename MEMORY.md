@@ -588,7 +588,7 @@ HTTP 400 {"code":11128,"msg":"request illegal",
 
 ## 11. v0.9.7：WorkBuddy 桥梁「账号受限」修复（2026-12-02）
 
-参考项目：`D:\WorkBuddy_work\2026-12-02-16-14-04\_ref_dsh-get-it-for-free`
+参考项目：`<工作区>/_ref_dsh-get-it-for-free`
 （GitHub `hulibuld/dsh-get-it-for-free`，只读取其 `vendor/channel-pack/pack.js`
 与 `docs/FIXES.md`，未运行其代码）。**全程未用真实账号做任何请求**。
 
@@ -627,7 +627,7 @@ HTTP 400 {"code":11128,"msg":"request illegal",
 - 探针一律用假凭据 + 假 fetch。真实账号只做正常使用，不用于探测。
 
 ### 验证
-离线探针：`D:\WorkBuddy_work\2026-12-02-16-14-04\_dsh_offline_verify.mjs`
+离线探针：`<工作区>/_dsh_offline_verify.mjs`
 （会话 ID 稳定性 / 头形状 / UA / 指纹改写 / 11140 只发一次并冷却）。
 改完**必须重启 DSH** 才生效（link 包源码即时生效但宿主不热更）。
 
@@ -715,7 +715,7 @@ ref 与 `~/.dsh/channel-pack/state.json` 的 `workbuddy-411d5451` 条目都不�
 
 同时把 `wbai` 未注册时的日志从 info 升级为 warn，明确写出「条目 N 条、可用凭据 0 条」并指向审计流水。
 
-验证：`D:/WorkBuddy_work/2026-11-10-15-53-59/account-audit-test.mjs`（临时 DSH_HOME、假账号、假 token）
+验证：`<工作区>/account-audit-test.mjs`（临时 DSH_HOME、假账号、假 token）
 覆盖外部删除告警 / 自身写入不误报 / 停机期间删除 / 无 token 泄露，ALL PASS。
 真实账号池只读采样：11 条账号、14 个 ref、`workbuddy:1`（`workbuddy-411d5451` 在位）。
 

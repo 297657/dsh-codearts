@@ -884,7 +884,7 @@ await test('设备装了清言客户端时，「添加账号」直接导入登�
         status: 0,
         result: {
           nickname: 'momo清言',
-          phone: '156****1523',
+          phone: '138****5678',
           avatar: 'https://new-front.chatglm.cn/user_avatar/a.jpg',
           is_guest: false,
           member_info: { left_score: '1234.5', score_rule: '免费用户，登录赠送200积分/天' },
@@ -899,7 +899,7 @@ await test('设备装了清言客户端时，「添加账号」直接导入登�
       assert.equal(add.json.mode, 'imported')
       assert.equal(add.json.source, 'chatglm-desktop')
       assert.equal(add.json.account?.name, 'momo清言')
-      assert.equal(add.json.account?.phone, '156****1523')
+      assert.equal(add.json.account?.phone, '138****5678')
       assert.equal(JSON.stringify(add.json).includes(FAKE_TOKEN), false)
       assert.equal(readFileSync(`${home}/storages/glm-web/token.txt`, 'utf8').trim(), FAKE_TOKEN)
       // 账号资料单独缓存在本机，设置页刷新后仍知道「当前登录的是哪个账号」。
@@ -914,7 +914,7 @@ await test('设备装了清言客户端时，「添加账号」直接导入登�
       const glmChannel = (status.json?.channels ?? []).find(row => row.id === 'glm-web')
       const row = glmChannel?.accounts?.[0]
       assert.equal(row?.nickname, 'momo清言')
-      assert.equal(row?.profile?.phone, '156****1523')
+      assert.equal(row?.profile?.phone, '138****5678')
 
       // 显式用浏览器登录：跳过静默导入，走浏览器路径（测试环境禁用了浏览器 → browser-url）
       await callRoute(handler, 'POST', '/glm-web/token', { token: '' })
