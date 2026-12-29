@@ -24,6 +24,9 @@ window.__ModuleLoader__.load({
       try { return new URL('api/codearts-checkin', document.baseURI).pathname } catch { return '/api/codearts-checkin' }
     })()
 
+    const isMobileClient = () => /Android|iPhone|iPad|iPod|Mobile/i.test(
+      typeof navigator === 'object' ? (navigator.userAgent ?? '') : '')
+
     async function api(path, opts = {}) {
       const { timeout = 60_000, ...fetchOpts } = opts
       const ctrl = new AbortController()
@@ -68,6 +71,33 @@ window.__ModuleLoader__.load({
       '.dcs_qrimg{padding:8px;border-radius:10px;background:#fff;display:inline-flex;line-height:0}',
       '.dcs_qrimg svg{width:220px;height:220px;display:block}',
       '.dcs_qrlink{margin:0;font-size:10px;word-break:break-all;color:var(--dsw-alias-label-tertiary);max-width:100%}',
+      // 智谱清言网页版登录态粘贴表单
+      '.dcs_token{display:flex;flex-direction:column;gap:8px;padding:10px 11px;border-radius:10px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2)}',
+      '.dcs_tokentitle{margin:0;font-size:12.5px;font-weight:680}',
+      '.dcs_tokensteps{margin:0;padding-left:18px;font-size:11.5px;line-height:1.6;color:var(--dsw-alias-label-secondary)}',
+      '.dcs_tokeninput{width:100%;padding:7px 9px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px}',
+      '.dcs_tokenacts{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}',
+      '.dcs_tokenerr{margin:0;font-size:11.5px;color:var(--dsw-alias-state-error-primary)}',
+      // 手机端适配：窄屏下按钮通栏、账号行换行、输入框与点击目标加大。
+      '@media (max-width:640px){'
+        + '.dcs_root{gap:12px;padding:0 2px}'
+        + '.dcs_titles h2{font-size:19px}'
+        + '.dcs_sub{font-size:12px}'
+        + '.dcs_pills{margin-left:0}'
+        + '.dcs_sechead{gap:6px}.dcs_sec_hint{margin-left:0;flex-basis:100%}'
+        + '.dcs_panel{padding:10px 11px;border-radius:11px}'
+        + '.dcs_chanacts{justify-content:stretch}.dcs_chanacts .dcs_btn{width:100%;padding:9px 12px}'
+        + '.dcs_row{gap:8px}'
+        + '.dcs_who{min-width:0;flex:1 1 100%}'
+        + '.dcs_msg{min-width:0;flex:1 1 100%}'
+        + '.dcs_rowacts{margin-left:0;width:100%;justify-content:flex-end;flex-wrap:wrap}'
+        + '.dcs_btn{min-height:36px;padding:8px 12px}'
+        + '.dcs_list{flex-wrap:wrap}'
+        + '.dcs_tokenacts{justify-content:stretch}.dcs_tokenacts .dcs_btn{flex:1 1 auto}'
+        + '.dcs_tokeninput{font-size:12.5px;padding:9px 10px}'
+        + '.dcs_qrimg svg{width:min(220px,72vw);height:min(220px,72vw)}'
+        + '.dcs_actions .dcs_btn{flex:1 1 auto}'
+        + '}',
     ].join('')
 
     /** 手机 DSH Go 的一键更新命令，与 README 的「在手机上一键安装」保持一致。 */
@@ -268,7 +298,7 @@ window.__ModuleLoader__.load({
                 + ` · 队列 ${queue.queueLength ?? 0} · ${queue.model}`))
     }
 
-    function ChannelCard({ channel, onAct, onAdd, acting, adding, sessions, queue, onAbortSessions, onProbeQueue }) {
+    function ChannelCard({ channel, onAct, onAdd, onBrowserLogin, onManualToken, acting, adding, sessions, queue, onAbortSessions, onProbeQueue, tokenForm, tokenValue, tokenError, savingToken, onTokenChange, onSaveToken, onCloseToken }) {
       const total = channel.accounts.length
       // 同一华为云账号被登录两次时，它的额度只能算一次：否则标题行的「剩余」
       // 会显示成两倍（用户看到的就是「积分不准确」）。
@@ -286,16 +316,62 @@ window.__ModuleLoader__.load({
       // 所以这里不再需要「请先创建 AK/SK」那种手工步骤。
       const addHint = channel.id === 'codearts'
         ? '用华为云账号在浏览器授权登录；临时凭据由本插件自动续期。'
-        : '用浏览器授权登录，完成后账号会自动出现在列表里。'
+        : channel.id === 'glm-web'
+          ? '点「登录」优先静默读取本机已登录的清言客户端（App 不用运行），直接显示账号并可用模型；该设备没有客户端登录态时才打开清言登录窗口；也可用「手动粘贴登录态」。登录态只保存在本机。'
+          : '用浏览器授权登录，完成后账号会自动出现在列表里。'
 
       return h(Section, { title: channel.name, hint },
         h('div', { className: 'dcs_panel' },
           h('div', { className: 'dcs_chanacts' },
+            channel.id === 'glm-web'
+              ? h('button', {
+                type: 'button', className: 'dcs_btn ghost',
+                disabled: adding !== '' || savingToken,
+                onClick: () => onBrowserLogin(channel),
+              }, '用浏览器登录')
+              : null,
+            channel.id === 'glm-web'
+              ? h('button', {
+                type: 'button', className: 'dcs_btn ghost',
+                disabled: adding !== '' || savingToken,
+                onClick: () => onManualToken(channel),
+              }, '手动粘贴登录态')
+              : null,
             h('button', {
               type: 'button', className: 'dcs_btn ghost',
               disabled: adding !== '',
               onClick: () => onAdd(channel),
-            }, adding === channel.id ? '正在打开授权页…' : '添加账号')),
+            }, adding === channel.id
+              ? '正在登录…'
+              : channel.id === 'glm-web' ? (total > 0 ? '重新登录' : '登录') : '添加账号')),
+          tokenForm && channel.id === 'glm-web'
+            ? h('div', { className: 'dcs_token' },
+              h('p', { className: 'dcs_tokentitle' }, '手动粘贴智谱清言网页版登录态'),
+              h('ol', { className: 'dcs_tokensteps' },
+                h('li', null, '电脑端：在浏览器登录 chatglm.cn，开发者工具 → Application → Cookies（或 Local Storage），复制 chatglm_refresh_token 的值；手机端无法自动回传，建议改在电脑端 DSH 操作或在支持开发者工具的浏览器取该值。'),
+                h('li', null, '粘贴到下方并保存；登录态只写入本机 ~/.dsh/storages/glm-web/token.txt（权限 0600），不会上传。')),
+              h('input', {
+                type: 'password',
+                className: 'dcs_tokeninput',
+                placeholder: '粘贴 chatglm_refresh_token',
+                value: tokenValue,
+                autoComplete: 'off',
+                spellCheck: false,
+                onChange: event => onTokenChange(event.target.value),
+              }),
+              tokenError ? h('p', { className: 'dcs_tokenerr' }, tokenError) : null,
+              h('div', { className: 'dcs_tokenacts' },
+                h('button', {
+                  type: 'button', className: 'dcs_btn ghost',
+                  disabled: savingToken,
+                  onClick: onCloseToken,
+                }, '取消'),
+                h('button', {
+                  type: 'button', className: 'dcs_btn primary',
+                  disabled: savingToken || tokenValue.trim() === '',
+                  onClick: onSaveToken,
+                }, savingToken ? '保存中…' : '保存登录态')))
+            : null,
           // 后台登录的成败只在这里说：否则「点了一次没反应」会让人反复点。
           // 每条都带时间：不带时间的话，十分钟前的失败看起来就像刚刚发生的。
           (channel.notices ?? []).map((notice, index) => h('p', {
@@ -309,7 +385,10 @@ window.__ModuleLoader__.load({
             ? h('p', { className: 'dcs_note' },
               '这个账号的免费额度已接入模型选择器（provider devcloud）：'
               + '直接选 GLM-5.2 / deepseek-v4 等即可，额度按 UTC+8 自然日重置。')
-            : null,
+            : channel.id === 'glm-web' && total > 0
+              ? h('p', { className: 'dcs_note' },
+                '这些账号已接入模型选择器（provider glm-web）：打开模型列表即可选清言在线模型，多账号按「首选优先」轮转；每个账号的每日登录积分都会随自动签到一起领取。')
+              : null,
           total === 0
             ? h('p', { className: 'dcs_note' }, `还没有账号。点右上角「添加账号」——${addHint}`)
             : channel.accounts.map(row => {
@@ -328,6 +407,9 @@ window.__ModuleLoader__.load({
                     row.duplicateOf === undefined
                       ? null
                       : h('span', { className: 'dcs_dup' }, '同一账号')),
+                  channel.id === 'glm-web' && typeof row.profile?.phone === 'string' && row.profile.phone !== ''
+                    ? h('span', null, `手机号 ${row.profile.phone}`)
+                    : null,
                   h('span', null, row.id)),
                 h(Badge, { state: row.state }),
                 h('div', { className: 'dcs_msg' },
@@ -347,7 +429,8 @@ window.__ModuleLoader__.load({
                     ? h('div', { className: 'dcs_dim' }, row.warning)
                     : null),
                 h('div', { className: 'dcs_rowacts' },
-                  // 首选对三家渠道都生效：它决定「默认先用哪个账号」。
+                  // 三家渠道都是真实账号池条目（v0.9.21 起清言也是），操作完全同构：
+                  // 设为首选 / 启停 / 退出。退出会连凭据一起清掉，需重新登录恢复。
                   row.preferred !== true
                     ? h('button', {
                       type: 'button', className: 'dcs_btn ghost',
@@ -410,6 +493,21 @@ window.__ModuleLoader__.load({
       const [rejection, setRejection] = useState(null)
       const [analysis, setAnalysis] = useState(null)
       const [analyzing, setAnalyzing] = useState(false)
+      // 智谱清言网页版登录态粘贴表单（不走浏览器 OAuth）
+      const [tokenForm, setTokenForm] = useState(false)
+      const [tokenValue, setTokenValue] = useState('')
+      const [tokenError, setTokenError] = useState('')
+      const [savingToken, setSavingToken] = useState(false)
+      // 清言专用登录浏览器已打开时，这里显示其窗口实时截图（手机访问电脑端 DSH 时扫码用）。
+      const [glmQr, setGlmQr] = useState(null)
+      const glmQrOpen = glmQr !== null
+      useEffect(() => {
+        if (!glmQrOpen) return undefined
+        const timer = setInterval(() => {
+          setGlmQr(q => (q === null ? q : { tick: q.tick + 1 }))
+        }, 2000)
+        return () => clearInterval(timer)
+      }, [glmQrOpen])
 
       /**
        * 读状态。
@@ -646,7 +744,9 @@ window.__ModuleLoader__.load({
         const name = row.nickname || row.id
         if (kind === 'remove') {
           const confirmed = typeof window !== 'undefined' && typeof window.confirm === 'function'
-            ? window.confirm(`退出账号「${name}」？\n\n这会同时删除本机保存的凭据：该账号的模型会立即不可用，且无法在签到页恢复（需要重新登录）。`)
+            ? window.confirm(channel.id === 'glm-web'
+              ? `退出清言账号「${name}」？\n\n这会删除该账号的登录凭据：它的清言模型与每日签到都会立即停用；重新登录即可恢复（清言最后一个账号退出时还会清掉旧版单账号登录态文件）。`
+              : `退出账号「${name}」？\n\n这会同时删除本机保存的凭据：该账号的模型会立即不可用，且无法在签到页恢复（需要重新登录）。`)
             : false
           if (!confirmed) return
         }
@@ -685,21 +785,113 @@ window.__ModuleLoader__.load({
         }
       }, [load])
 
-      const add = useCallback(async channel => {
+      const add = useCallback(async (channel, options = {}) => {
         if (adding !== '') return
         setAdding(channel.id)
         setError(null)
         setNotice('')
-        // 先在点击手势里占一个空窗口：等 RPC 返回再 open 会被浏览器当弹窗拦掉。
+        setGlmQr(null)
+        // 清言优先走本机静默登录（不弹浏览器）；只有确实需要浏览器登录时才
+        // 在拿到结果后直接 window.open，避免静默登录时先闪一个空白窗口。
+        // 其它渠道仍按老流程先占空弹窗，保证授权链接仍属于用户手势。
         let popup = null
-        try { popup = window.open('about:blank', '_blank') } catch { popup = null }
+        if (channel.id !== 'glm-web') {
+          try { popup = window.open('about:blank', '_blank') } catch { popup = null }
+        }
+        const closePopup = () => { try { if (popup !== null && !popup.closed) popup.close() } catch { /* 关不掉就算了 */ } }
         try {
           const res = await api('/accounts/add', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ channel: channel.id }),
+            body: JSON.stringify({ channel: channel.id, ...(options.mode === undefined ? {} : { mode: options.mode }) }),
             timeout: 60_000,
           })
+          // 清言：三条路径——本机客户端静默登录 / 浏览器登录自动回传 / loginUrl 交给本页打开。
+          if (channel.id === 'glm-web') {
+            if (res?.mode === 'token') {
+              closePopup()
+              setTokenForm(true)
+              setTokenValue('')
+              setTokenError(typeof res.message === 'string' && res.message !== '' ? res.message : '')
+              return
+            }
+            if (res?.mode === 'imported') {
+              closePopup()
+              await load(true)
+              const acc = res.account
+              const who = acc && typeof acc.name === 'string' && acc.name !== ''
+                ? `账号 ${acc.name}${typeof acc.phone === 'string' && acc.phone !== '' ? `（${acc.phone}）` : ''}`
+                : ''
+              setNotice(`已静默登录本机清言客户端${who === '' ? '' : `：${who}`}（${res.accountId && res.updated === true ? '更新' : '新增'}账号池条目），无需打开浏览器；模型选择器与每日签到现在可用了。要添加第二个账号，请点「用浏览器登录」换号登录。`)
+              return
+            }
+            if (res?.mode === 'browser-url') {
+              const url = typeof res.loginUrl === 'string' && res.loginUrl !== '' ? res.loginUrl : 'https://chatglm.cn'
+              const mobile = res.mobile === true || isMobileClient()
+              // 服务端已经用系统默认浏览器打开时不再重复开标签页；
+              // 否则（手机端 / 服务端打不开）仍由本页 window.open 兜底。
+              if (res?.opened !== true) {
+                if (popup !== null && !popup.closed) {
+                  try { popup.location.replace(url) } catch { window.open(url, '_blank', 'noopener') }
+                } else {
+                  window.open(url, '_blank', 'noopener')
+                }
+              }
+              if (mobile) {
+                setNotice('已在浏览器打开清言登录页。手机端系统浏览器无法把登录态自动回传给插件：若手机已装并登录清言 App，可在登录页选择 App 方式登录；仍拿不到登录态时请点「手动粘贴登录态」，或改在电脑端 DSH 完成登录。')
+                setTokenForm(true)
+                setTokenValue('')
+                setTokenError('')
+              } else {
+                setNotice(`${typeof res.message === 'string' && res.message !== '' ? `${res.message}；` : ''}请在打开的页面完成手机号或微信登录；若设备已装并登录清言客户端，完全退出客户端后再点一次「登录」可静默读取账号，也可用「手动粘贴登录态」。`)
+              }
+              // 不阻塞「添加账号」按钮：后台静默轮询一会儿，若登录态被其它路径
+              // 写入（扩展回调 / 客户端导入），设置页会自动刷新。
+              void (async () => {
+                for (let i = 0; i < 90; i++) {
+                  await new Promise(r => setTimeout(r, 2000))
+                  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') continue
+                  const probe = await api('/glm-web/login/status').catch(() => null)
+                  if (probe?.configured === true) {
+                    await load(true)
+                    setNotice('清言登录成功，登录态已自动导入；模型选择器与每日签到现在可用了。')
+                    return
+                  }
+                }
+              })()
+              return
+            }
+            if (res?.ok !== true || res?.mode !== 'browser') throw new Error(res?.message ?? '无法打开清言登录窗口')
+            closePopup()
+            // 手机浏览器访问电脑端 DSH：电脑拉起专用登录窗口，手机这页实时显示截图，
+            // 可直接用另一台设备扫码或在电脑上操作，不再强制手动粘贴 token。
+            const mobileView = res?.mobile === true || isMobileClient()
+            if (mobileView) {
+              setGlmQr({ tick: 0 })
+              setNotice('登录窗口已在运行 DSH 的电脑上打开，下方每 2 秒刷新登录画面：可用微信或清言 App 扫码，也可直接在电脑上输入手机号验证码；成功后自动导入。')
+            } else {
+              setGlmQr(null)
+              setNotice('已打开清言登录窗口：请用手机号验证码或微信扫码登录，成功后会自动导入登录态（无需手动复制 token）。')
+            }
+            let done = false
+            for (let i = 0; i < 150 && !done; i++) {
+              await new Promise(r => setTimeout(r, 2000))
+              const probe = await api('/glm-web/login/status').catch(() => null)
+              if (probe?.configured === true) {
+                done = true
+                setGlmQr(null)
+                await load(true)
+                setNotice('清言登录成功，登录态已自动导入；模型选择器与每日签到现在可用了。')
+              } else if (probe?.active !== true) {
+                break
+              }
+            }
+            if (!done) {
+              setGlmQr(null)
+              setNotice('登录窗口已关闭或超时未完成；需要时可点「手动粘贴登录态」，或重新点「添加账号」。')
+            }
+            return
+          }
           const url = res?.loginUrl
           if (typeof url !== 'string' || url === '') throw new Error('服务端没有返回登录地址')
           // 二维码面板只给手机端用：桌面浏览器打开登录页本来就能正常扫微信
@@ -729,11 +921,43 @@ window.__ModuleLoader__.load({
           setAddSeq(seq => seq + 1)
         } catch (e) {
           try { if (popup !== null && !popup.closed) popup.close() } catch { /* 关不掉就算了 */ }
+          setGlmQr(null)
           setError(String(e?.message ?? e))
         } finally {
           setAdding('')
         }
-      }, [adding])
+      }, [adding, load])
+
+      const manualToken = useCallback(() => {
+        setTokenForm(true)
+        setTokenValue('')
+        setTokenError('')
+        setError(null)
+        setNotice('')
+      }, [])
+
+      const saveToken = useCallback(async () => {
+        if (savingToken) return
+        setSavingToken(true)
+        setTokenError('')
+        try {
+          const res = await api('/glm-web/token', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ token: tokenValue.trim() }),
+            timeout: 30_000,
+          })
+          if (res?.ok === false) throw new Error(res.message ?? '登录态保存失败')
+          setTokenForm(false)
+          setTokenValue('')
+          setNotice('智谱清言登录态已保存到本机；模型选择器与每日签到现在可以用了。')
+          await load(true)
+        } catch (e) {
+          setTokenError(String(e?.message ?? e))
+        } finally {
+          setSavingToken(false)
+        }
+      }, [savingToken, tokenValue, load])
 
       const channels = state?.channels ?? []
       const claimable = channels.reduce((sum, c) => sum + (c.claimableCount ?? 0), 0)
@@ -744,7 +968,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'dcs_head' },
           h('div', { className: 'dcs_titles' },
             h('h2', null, '每日签到'),
-            h('p', { className: 'dcs_sub' }, '定时把 CodeBuddy、WorkBuddy、华为云 CodeArts 的每日签到跑掉；这里可以手动补签或查看结果。')),
+            h('p', { className: 'dcs_sub' }, '定时把 CodeBuddy、WorkBuddy、华为云 CodeArts、智谱清言网页版的每日签到跑掉；这里可以手动补签或查看结果。')),
           h('div', { className: 'dcs_pills' },
             state?.date ? h('span', { className: 'dcs_pill' }, state.date) : null,
             // 缓存读出来的快照要标时间：否则「数字怎么没变」会变成新的疑问。
@@ -799,6 +1023,25 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', className: 'dcs_btn ghost', onClick: () => setQr(null) }, '收起')),
             h('p', { className: 'dcs_qrlink' },
               h('a', { className: 'dcs_link', href: qr.url, target: '_blank', rel: 'noreferrer' }, qr.url)))
+          : null,
+
+        // 清言专用登录窗口的实时画面（手机访问电脑端 DSH 时扫码用）。
+        // 电脑端登录窗口本身也会打开，这里只是把同一画面同步到手机页面。
+        glmQr
+          ? h('div', { className: 'dcs_panel dcs_qr' },
+            h('p', { className: 'dcs_qrnote' }, '扫码登录智谱清言（实时画面）'),
+            h('div', { className: 'dcs_qrimg', style: { background: '#111' } },
+              h('img', {
+                src: `${API}/glm-web/login/qr?t=${glmQr.tick}`,
+                alt: '智谱清言登录窗口画面',
+                style: { width: 'min(360px, 82vw)', height: 'auto', display: 'block', borderRadius: '6px' },
+              })),
+            h('ol', { className: 'dcs_qrsteps' },
+              h('li', null, '画面每 2 秒自动刷新；用另一台手机扫画面里的二维码，或直接在电脑上的登录窗口输入手机号验证码'),
+              h('li', null, '手机已装并登录清言 App 时，也可用 App 内扫码/打开登录页完成登录'),
+              h('li', null, '成功后自动导入登录态，无需手动粘贴；画面一直空白时请改用「手动粘贴登录态」')),
+            h('div', { className: 'dcs_qractions' },
+              h('button', { type: 'button', className: 'dcs_btn ghost', onClick: () => setGlmQr(null) }, '收起')))
           : null,
 
         // 更新横幅：link: 安装不会有 DSH 原生提示，这里自己问 GitHub latest release。
@@ -917,12 +1160,21 @@ window.__ModuleLoader__.load({
             channel,
             onAct: act,
             onAdd: add,
+            onBrowserLogin: channel => add(channel, { mode: 'browser' }),
+            onManualToken: manualToken,
             acting,
             adding,
             sessions: channel.id === 'codearts' ? sessions : null,
             queue: channel.id === 'codearts' ? queue : null,
             onAbortSessions: abortSessions,
             onProbeQueue: probeQueue,
+            tokenForm,
+            tokenValue,
+            tokenError,
+            savingToken,
+            onTokenChange: setTokenValue,
+            onSaveToken: saveToken,
+            onCloseToken: () => { setTokenForm(false); setTokenValue(''); setTokenError('') },
           })),
 
         h('p', { className: 'dcs_note' }, '启动后会自动跑一轮；这里手动签到不会重复领取已完成的奖励。'))

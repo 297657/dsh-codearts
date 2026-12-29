@@ -1,8 +1,9 @@
 /**
  * @local/dsh-codearts —— 签到 + 账号管理（WorkBuddy / CodeBuddy 中国版 / 华为云 CodeArts）。
  *
- * 设计取舍：本插件**不注册 LLM 适配器**，也不参与模型渠道选择；只负责
- * 各家的「每日签到」与这三家的账号增删，结果呈现在 `/api/codearts-checkin` 上。
+ * 设计取舍：签到与账号管理是插件主线，结果呈现在 `/api/codearts-checkin` 上；
+ * 同时在本插件内直接注册若干模型 provider（`devcloud`、`kilodirect`、`wbai*`
+ * 以及 `glm-web` 智谱清言网页版），各渠道独立启停，任一渠道失败都不影响签到与其它渠道。
  *
  * 之所以连账号管理一起做：ofm 2.8.0 把这三个渠道整体移出账号池管理，
  * 账号数据与凭据都还在，但没有任何入口能新增、停用或退出。后端签到与
@@ -21,7 +22,7 @@
 import { randomBytes, createHash } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
 
-import { CHANNELS, channelById, accountsOf, readAccountPool, readCredential, resolveCredential, siteLabel, statePath, credentialsPath } from './lib/credentials.js'
+import { CHANNELS, channelById, accountsOf, readAccountPool, readCredential, resolveCredential, siteLabel, statePath, credentialsPath, dshHome } from './lib/credentials.js'
 import { qrSvg, qrPng } from './lib/qr.js'
 import { codeArtsIdentity } from './lib/identity.js'
 import { findDuplicateAccount, markDuplicates } from './lib/duplicates.js'
@@ -69,12 +70,124 @@ import {
 import { rejectionLogStatus, analyzeRejectionLog } from './lib/workbuddy-rejection-log.js'
 import { FALLBACK_IMAGE_PRICING } from './lib/image-pricing.js'
 import { KiloDirectAdapter, FREE_MODELS as KILO_FREE_MODELS, probeChat as probeKiloChat, probeCatalog as probeKiloCatalog } from './lib/kilo-direct.js'
+import {
+  createGlmWebClient,
+  GlmWebAdapter,
+  GLM_WEB_MODELS,
+  GLM_WEB_PROVIDER,
+  DEFAULT_CREDENTIAL_REF,
+  resolveGlmWebToken,
+  probeGlmWebChat,
+  saveGlmWebToken,
+  readGlmWebProfile,
+  saveGlmWebProfile,
+  clearGlmWebProfile,
+  looksLikeCredential,
+  isGuestCredential,
+  glmCredentialClaims,
+  credentialFromStorage,
+  fetchGlmWebStatus,
+  claimGlmWeb,
+  ORIGIN as GLM_WEB_ORIGIN,
+} from './lib/glm-web.js'
+import { startGlmWebBrowserLogin, readChatglmDesktopToken, openSystemBrowser } from './lib/glm-web-login.js'
 
 export const name = 'dsh-codearts-checkin'
 export const inject = []
 
 const ROUTE_PREFIX = '/api/codearts-checkin'
 const REQUEST_TIMEOUT_MS = 45_000
+
+/**
+ * 清言浏览器登录的一次性 state 与本机回调地址。
+ * 辅助扩展只把 chatglm.cn 的 chatglm_refresh_token 回传给这个 state，
+ * 防止任意网页往本机 /glm-web/token 塞凭据。
+ */
+const glmWebLogin = {
+  state: '',
+  callbackUrl: '',
+  at: 0,
+  closeBrowser: undefined,
+  // 当前这次专用登录浏览器会话（提供 screenshot() 给手机端实时显示二维码）。
+  session: undefined,
+  // 仅离线测试注入：非空时跳过真实拉起浏览器（验证 loginUrl 兜底路径）。
+  testBrowserError: '',
+}
+const GLM_WEB_LOGIN_TTL_MS = 6 * 60_000
+
+/** 读本机清言桌面客户端登录态；任何异常都只降级，不影响后续浏览器登录。 */
+async function readGlmWebLocalToken(log = logger) {
+  try {
+    return await readChatglmDesktopToken({ logger: log })
+  } catch (error) {
+    log?.warn?.(`dsh-codearts-checkin: 读取本机清言客户端登录态失败：${error?.message ?? error}`)
+    return undefined
+  }
+}
+
+/**
+ * 校验一枚 refresh_token 并顺手取得清言账号资料（昵称/脱敏手机号/头像）。
+ * - 明确鉴权失败（AUTH）才判为失效；网络抖动/超时仍然按可用处理，避免把好凭据挡在门外；
+ * - 超时 8 秒，不拖住登录点击。
+ */
+async function inspectGlmWebToken(token, log = logger) {
+  // 清言新开会话会先下发访客 refresh token（is_guest: true）：它不是账号，
+  // 不能算登录成功，否则浏览器一打开就被判成功并关闭（表现为闪退）。
+  if (isGuestCredential(token)) return { valid: false, guest: true }
+  try {
+    const client = createGlmWebClient({ logger: log, minIntervalMs: 0 })
+    const status = await fetchGlmWebStatus(token, { client, signal: AbortSignal.timeout(4_500) })
+    if (status?.guest === true) return { valid: false, guest: true }
+    return { valid: true, ...(status?.account === undefined ? {} : { account: status.account }) }
+  } catch (error) {
+    if (error?.code === 'AUTH') return { valid: false }
+    log?.warn?.(`dsh-codearts-checkin: 校验清言登录态失败（先按可用处理）：${error?.message ?? error}`)
+    return { valid: true }
+  }
+}
+
+/** 后台补齐账号资料缓存（token 写入后调用，不阻塞响应）。 */
+function rememberGlmWebProfile(token, log = logger) {
+  void inspectGlmWebToken(token, log).then(result => {
+    if (result.valid && result.account !== undefined) saveGlmWebProfile(result.account, glmIdentityKeyOf(token))
+  }).catch(() => {})
+}
+
+function callbackUrlOf(req) {
+  const host = typeof req?.headers?.host === 'string' ? req.headers.host.trim() : ''
+  if (!/^(127\.0\.0\.1|localhost):\d+$/i.test(host)) return ''
+  return `http://${host}${ROUTE_PREFIX}/glm-web/login/callback`
+}
+
+/** 手机 / 平板端（含手机远程连电脑桌面）：不启动专用桌面浏览器。 */
+function isMobileRequest(req) {
+  if (process.platform === 'android') return true
+  const ua = typeof req?.headers?.['user-agent'] === 'string' ? req.headers['user-agent'] : ''
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(ua)
+}
+
+function corsHeadersFor(req) {
+  const host = typeof req?.headers?.host === 'string' ? req.headers.host.trim() : ''
+  const localOrigin = /^(127\.0\.0\.1|localhost):\d+$/i.test(host) ? `http://${host}` : ''
+  const origin = typeof req?.headers?.origin === 'string' ? req.headers.origin.trim() : ''
+  // 允许：本机页面、chatglm.cn 页面、任何扩展页（chrome-extension://<id>）。
+  // 扩展 service worker 的 Origin 是 chrome-extension://<id>，只回显
+  // http://127.0.0.1:<port> 会被浏览器判跨域，回传因此失败。
+  const originAllowed = origin !== '' && (
+    origin === localOrigin
+    || origin === GLM_WEB_ORIGIN
+    || /^(chrome-extension|moz-extension):\/\//i.test(origin)
+  )
+  const allowOrigin = originAllowed ? origin : localOrigin
+  if (allowOrigin === '') return {}
+  return {
+    'Access-Control-Allow-Origin': allowOrigin,
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Private-Network': 'true',
+    'Vary': 'Origin',
+  }
+}
 
 /**
  * 注册给 DSH 的 provider id。
@@ -107,6 +220,48 @@ function today() {
 /** 4 字节随机十六进制，用作账号 id 与凭据名后缀（与 2.1.0 的 shortId 同形）。 */
 function randomSuffix() {
   return randomBytes(4).toString('hex').toUpperCase()
+}
+
+/**
+ * 某渠道参与签到/状态展示的账号列表。
+ *
+ * 清言网页版与其它渠道一样走真实账号池（`channel-pack/state.json`）：
+ * 每个账号一条 `{ id, provider: 'glm-web', credentialRef, identityKey }`，
+ * refresh token 存在凭据服务里（`GLM_WEB_*` 引用），支持多账号共存、
+ * 首选 / 启用停用 / 退出，与 CodeArts、腾讯系完全同构。
+ */
+function poolAccountsOf(channel) {
+  return accountsOf(channel.id)
+}
+
+/** 清言账号身份键：优先 JWT 载荷里的 uid / sub，缺了就用 token 指纹兜底。 */
+function glmIdentityKeyOf(token) {
+  const claims = glmCredentialClaims(token)
+  const key = claims?.uid ?? claims?.sub
+  if (typeof key === 'string' && key !== '') return key
+  return createHash('sha256').update(String(token)).digest('hex').slice(0, 16)
+}
+
+/** 读取一个清言池账号的 refresh token（凭据服务 / 明文 YAML 双通道）。 */
+async function glmTokenForAccount(account, deps) {
+  if (typeof account?.credentialRef !== 'string' || account.credentialRef === '') return undefined
+  const resolved = await resolveCredential(account.credentialRef, deps?.getCredentials?.()).catch(() => undefined)
+  const value = typeof resolved === 'string'
+    ? resolved
+    : resolved?.refresh_token ?? resolved?.token ?? resolved?.value
+  return looksLikeCredential(value) ? String(value).trim() : undefined
+}
+
+/** 渠道内实际生效的清言账号：首选优先，其次按池内顺序，全部停用则回退旧版单凭据。 */
+async function preferredGlmWebToken({ service, signal } = {}) {
+  const rows = accountsOf(GLM_WEB_PROVIDER).filter(row => row.enabled !== false)
+  const ordered = [...rows.filter(row => row.preferred === true), ...rows.filter(row => row.preferred !== true)]
+  for (const row of ordered) {
+    const token = await glmTokenForAccount(row, { getCredentials: () => service })
+    if (token !== undefined) return token
+  }
+  // 兼容旧版：只写过 token.txt / 环境变量 / GLM_WEB_REFRESH_TOKEN 的环境。
+  return resolveGlmWebToken({ credentialService: service, refName: DEFAULT_CREDENTIAL_REF, signal })
 }
 
 /**
@@ -293,6 +448,30 @@ async function statusOf(provider, account, deps) {
   const channel = channelById(provider)
   if (channel === undefined) return { state: 'error', message: `未知渠道 ${provider}` }
 
+  if (provider === GLM_WEB_PROVIDER) {
+    const token = await glmTokenForAccount(account, deps)
+    if (token === undefined) {
+      return {
+        state: 'inactive',
+        message: '本机没有该账号的清言登录态：请重新登录，或检查凭据是否被删除',
+      }
+    }
+    const identityKey = glmIdentityKeyOf(token)
+    try {
+      const client = createGlmWebClient({ logger: deps?.logger, minIntervalMs: 0 })
+      const status = await fetchGlmWebStatus(token, { client })
+      // 上游能拿到账号资料就顺手缓存（带身份键，多账号不会串号）；拿不到时
+      // 退回池里的昵称，账号卡片始终显示「当前是哪个号」。
+      if (status?.account !== undefined) saveGlmWebProfile(status.account, identityKey)
+      const profile = status?.account ?? (readGlmWebProfile()?.key === identityKey ? readGlmWebProfile() : undefined)
+      return profile === undefined
+        ? status
+        : { ...status, nickname: profile.name, profile }
+    } catch (error) {
+      return { state: 'error', message: error?.message ?? String(error) }
+    }
+  }
+
   const resolved = await credentialOf(account, deps)
   if (!resolved.ok) return { state: 'error', message: resolved.message }
 
@@ -322,6 +501,18 @@ async function statusOf(provider, account, deps) {
 async function claimOf(provider, account, deps) {
   const channel = channelById(provider)
   if (channel === undefined) return { kind: 'failed', message: `未知渠道 ${provider}` }
+
+  if (provider === GLM_WEB_PROVIDER) {
+    const token = await glmTokenForAccount(account, deps)
+    if (token === undefined) {
+      return {
+        kind: 'inactive',
+        message: '本机没有该账号的清言登录态：请重新登录，或检查凭据是否被删除',
+      }
+    }
+    const client = createGlmWebClient({ logger: deps?.logger, minIntervalMs: 0 })
+    return claimGlmWeb(token, { client })
+  }
 
   const resolved = await credentialOf(account, deps)
   if (!resolved.ok) return { kind: 'failed', message: resolved.message }
@@ -403,7 +594,7 @@ async function collectStatus(deps, options = {}) {
 
   const tasks = []
   for (const channel of CHANNELS) {
-    for (const account of accountsOf(channel.id)) tasks.push({ channel, account })
+    for (const account of poolAccountsOf(channel)) tasks.push({ channel, account })
   }
 
   let queried = await mapLimit(tasks, 3, async ({ channel, account }) => ({
@@ -450,11 +641,16 @@ async function collectStatus(deps, options = {}) {
   const patches = []
   for (const item of queried) {
     const identity = item.status.identity
-    if (identity === undefined) continue
+    // 清言：状态里带回的昵称（user/info）也回填到池条目，账号卡片显示真实账号名。
+    const glmName = item.channel.id === GLM_WEB_PROVIDER ? item.status?.account?.name : undefined
+    if (identity === undefined && glmName === undefined) continue
     const patch = {}
-    if (item.account.identityKey !== identity.key) patch.identityKey = identity.key
-    if ((item.account.nickname === undefined || item.account.nickname === item.account.id)
-      && identity.name !== '') patch.nickname = identity.name
+    if (identity !== undefined) {
+      if (item.account.identityKey !== identity.key) patch.identityKey = identity.key
+      if ((item.account.nickname === undefined || item.account.nickname === item.account.id)
+        && identity.name !== '') patch.nickname = identity.name
+    }
+    if (glmName !== undefined && glmName !== '' && glmName !== item.account.nickname) patch.nickname = glmName
     if (Object.keys(patch).length > 0) patches.push({ id: item.account.id, patch })
   }
   for (const { id, patch } of patches) {
@@ -503,7 +699,7 @@ async function claimAll(only, deps) {
   // 纯属白跑一趟，还多一次可能触发风控的写入。
   const claimedIdentities = new Set()
   for (const channel of CHANNELS) {
-    const accounts = accountsOf(channel.id)
+    const accounts = poolAccountsOf(channel)
     for (const account of accounts) {
       if (only !== undefined && only !== channel.id && only !== account.id) continue
 
@@ -768,6 +964,68 @@ export function apply(ctx) {
   // getCredentials 供 credentialOf 走双通道读取（手机端必需）。
   const deps = { getStore: () => credentials, getCredentials: () => credentials, logger }
 
+  // ── 清言账号池写入：同一身份更新凭据，新身份新增账号 ─────────────────────
+  // 多账号共存：每次登录（静默导入 / 浏览器回传 / 手动粘贴）都会落成池里的一条，
+  // identityKey 用 JWT 的 uid 区分同一账号（重复登录 = 轮换凭据，不重复建条目）。
+  async function upsertGlmWebAccount(token, { account, logger: log = logger } = {}) {
+    const identityKey = glmIdentityKeyOf(token)
+    const rows = accountsOf(GLM_WEB_PROVIDER)
+    const existing = rows.find(row => row.identityKey === identityKey)
+    const serialized = JSON.stringify({ refresh_token: token })
+    const nickname = typeof account?.name === 'string' && account.name !== ''
+      ? account.name
+      : existing?.nickname ?? '智谱清言'
+    if (existing !== undefined) {
+      if (credentials !== null && credentials !== undefined) {
+        await credentials.set(existing.credentialRef, serialized)
+      }
+      if (existing.nickname !== nickname) {
+        try { updateAccount(existing.id, { nickname }) } catch { /* 只影响显示 */ }
+      }
+      invalidateStatusCache()
+      return { accountId: existing.id, created: false, nickname }
+    }
+    if (credentials === null || credentials === undefined) {
+      throw new Error('凭据服务不可用，无法保存清言账号')
+    }
+    const refName = `GLM_WEB_${randomSuffix()}`
+    await credentials.set(refName, serialized)
+    const id = `glm-web-${randomSuffix()}`
+    addAccount({
+      id,
+      provider: GLM_WEB_PROVIDER,
+      nickname,
+      credentialRef: refName,
+      identityKey,
+      createdAt: Date.now(),
+      // 池里第一条自动成为首选，后续登录的账号不抢首选。
+      ...(rows.length === 0 ? { preferred: true } : {}),
+    })
+    invalidateStatusCache()
+    return { accountId: id, created: true, nickname }
+  }
+
+  // 旧版单账号迁移：token.txt 里还有效且池里没有清言账号时，迁进账号池。
+  // 只跑一次、失败不影响其它功能（旧文件仍在，适配器仍能回退读到）。
+  ctx.effect?.(() => {
+    void (async () => {
+      try {
+        // 旧版登录态可能来自 token.txt、环境变量或 YAML refs，都能解析出来就迁移。
+        const legacy = credentialFromStorage(dshHome())
+          ?? await resolveGlmWebToken({ credentialService: credentials, refName: DEFAULT_CREDENTIAL_REF }).catch(() => undefined)
+        if (legacy === undefined || isGuestCredential(legacy)) return
+        if (accountsOf(GLM_WEB_PROVIDER).length > 0) return
+        const checked = await inspectGlmWebToken(legacy, logger)
+        if (!checked.valid) return
+        await upsertGlmWebAccount(legacy, { account: checked.account })
+        logger.info?.('dsh-codearts-checkin: 已把旧版单账号清言登录态迁移进账号池')
+      } catch (error) {
+        logger.warn?.(`dsh-codearts-checkin: 清言旧登录态迁移失败（不影响使用）：${error?.message ?? error}`)
+      }
+    })()
+    return () => {}
+  }, 'dsh-codearts-checkin: glm-web legacy migration')
+
   // ── 取一份「现在就能用」的 CodeArts 凭据（含临期自动续期）─────────────────
   // 模型渠道与签到共用同一条取凭据路径，续期逻辑只写一遍。
   const resolveCodeArtsCredential = async () => {
@@ -1001,6 +1259,26 @@ export function apply(ctx) {
       }
     }, 'dsh-codearts-checkin: kilo direct adapter')
 
+    // ── 智谱清言网页版 provider（GLM 网页版积分，不消耗开放平台 API 额度）──────
+    // 非官方私有网页接口，风险自担；凭据只从本机凭据服务/文件/环境变量读取，
+    // 插件不落日志、不回显。凭据缺失时仍注册渠道，模型选择器可见但调用会明确报错。
+    scoped.effect(() => {
+      try {
+        const glmWebClient = createGlmWebClient({ logger, minIntervalMs: 1500, authMode: 'refresh' })
+        const adapter = new GlmWebAdapter({
+          client: glmWebClient,
+          logger,
+          getRefreshToken: signal => preferredGlmWebToken({ service: credentials, signal }),
+        })
+        const dispose = llm.registerAdapter([GLM_WEB_PROVIDER], adapter)
+        logger.info?.(`dsh-codearts-checkin: llm adapter registered as ${GLM_WEB_PROVIDER}`)
+        return dispose
+      } catch (error) {
+        logger.warn?.(`dsh-codearts-checkin: 清言网页渠道注册失败（不影响其它功能）：${error?.message ?? error}`)
+        return () => {}
+      }
+    }, 'dsh-codearts-checkin: glm-web adapter')
+
     // ── WorkBuddy 渠道注册（池渠道按站点 + 桌面渠道）─────────────────────────
     // 池渠道：只要本设备登录了 WorkBuddy 账号就注册——凭据直连不依赖桌面端，
     //   PC 与手机同一套逻辑，多账号轮转 + 按账号冷却隔离。
@@ -1143,10 +1421,11 @@ export function apply(ctx) {
   ctx.inject(['webServer'], scoped => {
     const server = scoped.webServer
 
-    const json = (res, status, body) => {
+    const json = (res, status, body, extraHeaders) => {
       res.writeHead(status, {
         'content-type': 'application/json; charset=utf-8',
         'cache-control': 'no-store',
+        ...extraHeaders,
       })
       res.end(JSON.stringify(body))
     }
@@ -1528,6 +1807,270 @@ export function apply(ctx) {
           return
         }
 
+        // ── 智谱清言网页版：动态模型目录 + 签到 + 显式自检 + 登录态设置 ────────
+        // 一律不回显凭据；GET /glm-web 只读模型目录（拉不到就退回内置兜底）。
+        if (req.method === 'GET' && route === '/glm-web') {
+          const token = await preferredGlmWebToken({ service: credentials }).catch(() => undefined)
+          const refresh = url.searchParams.get('refresh') === '1'
+          let catalogSource = 'fallback'
+          let defaultModel = ''
+          let rows = GLM_WEB_MODELS
+          if (token !== undefined) {
+            try {
+              const client = createGlmWebClient({ logger, minIntervalMs: 0 })
+              const adapter = new GlmWebAdapter({ client, logger, getRefreshToken: async () => token })
+              const catalog = await adapter.catalog({ refresh })
+              rows = catalog.models
+              catalogSource = catalog.source
+              defaultModel = catalog.defaultModel
+            } catch (error) {
+              logger?.warn?.(`dsh-codearts-checkin: 清言模型目录不可用：${error?.message ?? error}`)
+            }
+          }
+          const glmRows = accountsOf(GLM_WEB_PROVIDER)
+          const preferredRow = glmRows.find(row => row.preferred === true) ?? glmRows.find(row => row.enabled !== false) ?? glmRows[0]
+          const cachedProfile = readGlmWebProfile()
+          // 多账号：资料缓存带身份键，只有属于当前首选账号的资料才直接展示。
+          const glmAccount = preferredRow === undefined
+            ? cachedProfile ?? null
+            : {
+              name: preferredRow.nickname,
+              ...(cachedProfile !== undefined && cachedProfile.key === preferredRow.identityKey
+                ? {
+                  ...(typeof cachedProfile.phone === 'string' && cachedProfile.phone !== '' ? { phone: cachedProfile.phone } : {}),
+                  ...(typeof cachedProfile.avatar === 'string' && cachedProfile.avatar !== '' ? { avatar: cachedProfile.avatar } : {}),
+                }
+                : {}),
+            }
+          json(res, 200, {
+            provider: GLM_WEB_PROVIDER,
+            configured: token !== undefined,
+            catalogSource,
+            defaultModel,
+            models: rows.map(row => ({
+              id: row.id,
+              name: row.name,
+              description: row.description,
+              selectedModel: row.selectedModel ?? '',
+              reasoningEfforts: (row.reasoningEfforts ?? []).map(item => ({ id: item.effort, name: item.display_name })),
+            })),
+            accounts: glmRows.map(row => ({ id: row.id, nickname: row.nickname, enabled: row.enabled, preferred: row.preferred === true })),
+            credentialRef: preferredRow?.credentialRef ?? DEFAULT_CREDENTIAL_REF,
+            account: glmAccount,
+            tokenStorage: '~/.dsh/storages/glm-web/token.txt（旧版单账号，已迁移进账号池）',
+          })
+          return
+        }
+        if (req.method === 'GET' && route === '/glm-web/checkin') {
+          const token = await preferredGlmWebToken({ service: credentials }).catch(() => undefined)
+          if (token === undefined) {
+            json(res, 200, { state: 'inactive', message: '未配置清言登录态' })
+            return
+          }
+          try {
+            const client = createGlmWebClient({ logger, minIntervalMs: 0 })
+            json(res, 200, await fetchGlmWebStatus(token, { client }))
+          } catch (error) {
+            json(res, 200, { state: 'error', message: error?.message ?? String(error) })
+          }
+          return
+        }
+        if (req.method === 'POST' && route === '/glm-web/checkin') {
+          const token = await preferredGlmWebToken({ service: credentials }).catch(() => undefined)
+          if (token === undefined) {
+            json(res, 200, { kind: 'inactive', message: '未配置清言登录态' })
+            return
+          }
+          const client = createGlmWebClient({ logger, minIntervalMs: 0 })
+          const outcome = await claimGlmWeb(token, { client })
+          invalidateStatusCache()
+          json(res, 200, outcome)
+          return
+        }
+        if (req.method === 'POST' && route === '/glm-web/probe') {
+          const payload = await readJson(req)
+          const token = await preferredGlmWebToken({ service: credentials }).catch(() => undefined)
+          if (token === undefined) {
+            json(res, 200, {
+              ok: false,
+              message: '未配置清言登录态：请设置 GLM_WEB_REFRESH_TOKEN 或调用 POST /api/codearts-checkin/glm-web/token',
+            })
+            return
+          }
+          const model = typeof payload?.model === 'string' && payload.model !== ''
+            ? payload.model
+            : GLM_WEB_MODELS[0].id
+          try {
+            const client = createGlmWebClient({ logger })
+            const result = await probeGlmWebChat({ credential: token, model, client })
+            json(res, 200, { ok: true, ...result })
+          } catch (error) {
+            json(res, 200, { ok: false, model, message: error?.message ?? String(error) })
+          }
+          return
+        }
+        if (req.method === 'OPTIONS' && route === '/glm-web/login/callback') {
+          res.writeHead(204, corsHeadersFor(req))
+          res.end()
+          return
+        }
+        // 临时辅助扩展从 chatglm.cn 回传登录态：校验一次性 state，绝不回显 token。
+        if (req.method === 'POST' && route === '/glm-web/login/callback') {
+          const cors = corsHeadersFor(req)
+          const payload = await readJson(req)
+          const state = typeof payload?.state === 'string' ? payload.state : ''
+          const token = typeof payload?.token === 'string' ? payload.token.trim() : ''
+          if (state === '' || state !== glmWebLogin.state || Date.now() - glmWebLogin.at > GLM_WEB_LOGIN_TTL_MS) {
+            json(res, 200, { ok: false, message: '登录会话已失效，请重新点「添加账号」' }, cors)
+            return
+          }
+          if (isGuestCredential(token)) {
+            // 访客令牌不是登录成功：保持登录会话与浏览器窗口，等用户真正登录。
+            json(res, 200, {
+              ok: false, guest: true,
+              message: '当前是清言访客登录态，请在登录窗口完成手机号验证码或微信登录',
+            }, cors)
+            return
+          }
+          if (!looksLikeCredential(token)) {
+            json(res, 200, { ok: false, message: '收到的登录态无效，请重新登录 chatglm.cn' }, cors)
+            return
+          }
+          const verified = await inspectGlmWebToken(token, logger)
+          if (!verified.valid) {
+            json(res, 200, {
+              ok: false,
+              ...(verified.guest === true ? { guest: true } : {}),
+              message: verified.guest === true
+                ? '当前是清言访客登录态，请在登录窗口完成手机号验证码或微信登录'
+                : '清言登录态校验未通过，请重新登录',
+            }, cors)
+            return
+          }
+          try {
+            // 多账号：同一身份轮换凭据，新身份新增池账号（首选不变）。
+            const saved = await upsertGlmWebAccount(token, { account: verified.account })
+            try { saveGlmWebToken(token) } catch { /* 旧版镜像失败不影响账号池 */ }
+            if (verified.account !== undefined) saveGlmWebProfile(verified.account, glmIdentityKeyOf(token))
+            glmWebLogin.state = ''
+            glmWebLogin.callbackUrl = ''
+            invalidateStatusCache()
+            if (verified.account === undefined) rememberGlmWebProfile(token, logger)
+            try { glmWebLogin.closeBrowser?.() } catch { /* 浏览器可能已被用户关闭 */ }
+            glmWebLogin.closeBrowser = undefined
+            glmWebLogin.session = undefined
+            logger.info?.(`dsh-codearts-checkin: 清言浏览器登录成功，已${saved.created ? '新增' : '更新'}账号${saved.nickname ? `（${saved.nickname}）` : ''}`)
+            json(res, 200, {
+              ok: true, configured: true,
+              accountId: saved.accountId,
+              ...(saved.created ? {} : { updated: true }),
+            }, cors)
+          } catch (error) {
+            json(res, 200, { ok: false, message: error?.message ?? String(error) }, cors)
+          }
+          return
+        }
+        if (req.method === 'GET' && route === '/glm-web/login/status') {
+          const sessionAlive = glmWebLogin.session?.alive?.() !== false
+          const active = sessionAlive && glmWebLogin.state !== '' && Date.now() - glmWebLogin.at <= GLM_WEB_LOGIN_TTL_MS
+          json(res, 200, { active, configured: await preferredGlmWebToken({ service: credentials }).then(t => t !== undefined).catch(() => false) })
+          return
+        }
+        // 手机端看登录窗口截图：服务端专用浏览器已自动点开登录弹窗（微信扫码/手机号），
+        // 手机页面每 2 秒刷一次这张图，可用另一台设备扫码或看电脑屏幕操作。只在登录会话
+        // 有效期内返回，不落盘、不缓存。
+        if (req.method === 'GET' && route === '/glm-web/login/qr') {
+          const active = glmWebLogin.state !== '' && Date.now() - glmWebLogin.at <= GLM_WEB_LOGIN_TTL_MS
+          let shot
+          if (active) {
+            try { shot = await glmWebLogin.session?.screenshot?.() } catch { shot = undefined }
+          }
+          if (!shot || active !== true) {
+            json(res, 404, { ok: false, error: '登录窗口尚未就绪或已关闭' })
+            return
+          }
+          res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' })
+          res.end(shot)
+          return
+        }
+        if (req.method === 'POST' && route === '/glm-web/import') {
+          const local = await readGlmWebLocalToken(logger)
+          if (local?.token === undefined) {
+            const configured = await preferredGlmWebToken({ service: credentials }).then(t => t !== undefined).catch(() => false)
+            json(res, 200, { ok: false, configured, message: local?.reason ?? '未在本机找到清言客户端登录态' })
+            return
+          }
+          const checked = await inspectGlmWebToken(local.token, logger)
+          if (!checked.valid) {
+            json(res, 200, {
+              ok: false,
+              configured: false,
+              ...(checked.guest === true ? { guest: true } : {}),
+              message: checked.guest === true
+                ? '本机清言客户端当前是访客登录态：请在客户端登录真实账号后再试'
+                : '本机清言客户端登录态已失效：请在客户端重新登录后再试',
+            })
+            return
+          }
+          try {
+            const saved = await upsertGlmWebAccount(local.token, { account: checked.account })
+            try { saveGlmWebToken(local.token) } catch { /* 旧版镜像失败不影响账号池 */ }
+            if (checked.account !== undefined) saveGlmWebProfile(checked.account, glmIdentityKeyOf(local.token))
+            invalidateStatusCache()
+            logger.info?.(`dsh-codearts-checkin: 已从本机清言客户端导入登录态（${saved.created ? '新增' : '更新'}账号）`)
+            json(res, 200, {
+              ok: true, configured: true, source: local.source ?? 'chatglm-desktop',
+              accountId: saved.accountId,
+              ...(saved.created ? {} : { updated: true }),
+              ...(checked.account === undefined ? {} : { account: checked.account }),
+            })
+          } catch (error) {
+            json(res, 200, { ok: false, message: error?.message ?? String(error) })
+          }
+          return
+        }
+        if (req.method === 'POST' && route === '/glm-web/token') {
+          const payload = await readJson(req)
+          const token = typeof payload?.token === 'string' ? payload.token.trim() : ''
+          if (isGuestCredential(token)) {
+            json(res, 200, {
+              ok: false, configured: false, guest: true,
+              message: '粘贴的是清言访客登录态，不是账号登录态；请登录真实账号后再复制',
+            })
+            return
+          }
+          try {
+            if (token === '') {
+              // 传空串 = 只清旧版单账号镜像；账号池条目请用「退出账号」逐个删除。
+              saveGlmWebToken('')
+              clearGlmWebProfile()
+              invalidateStatusCache()
+              json(res, 200, { ok: true, configured: await preferredGlmWebToken({ service: credentials }).then(t => t !== undefined).catch(() => false) })
+            } else {
+              const checked = await inspectGlmWebToken(token, logger)
+              if (!checked.valid) {
+                json(res, 200, {
+                  ok: false, configured: false,
+                  ...(checked.guest === true ? { guest: true } : {}),
+                  message: checked.guest === true
+                    ? '粘贴的是清言访客登录态，不是账号登录态'
+                    : '清言登录态校验未通过：请粘贴已登录账号的 refresh token',
+                })
+                return
+              }
+              const saved = await upsertGlmWebAccount(token, { account: checked.account })
+              try { saveGlmWebToken(token) } catch { /* 旧版镜像失败不影响账号池 */ }
+              if (checked.account !== undefined) saveGlmWebProfile(checked.account, glmIdentityKeyOf(token))
+              else rememberGlmWebProfile(token, logger)
+              invalidateStatusCache()
+              json(res, 200, { ok: true, configured: true, accountId: saved.accountId })
+            }
+          } catch (error) {
+            json(res, 200, { ok: false, message: error?.message ?? String(error) })
+          }
+          return
+        }
+
         // ── 会话：本机在途流可见 + 可终止 ──────────────────────────────────
         // 服务端**没有**查询/关闭会话的接口（`/api/v1/queue/list` 等一律
         // APIG.0101），所以这里只呈现本插件自己发起的流：它们的生命周期
@@ -1618,6 +2161,12 @@ export function apply(ctx) {
           }
 
           invalidateStatusCache()
+          // 清言最后一个账号退出时，把旧版单账号镜像（token.txt/profile.json）一并清掉，
+          // 避免「账号池已空、设置页却显示还有登录态」的错觉。
+          if (channel === GLM_WEB_PROVIDER && accountsOf(channel).length === 0) {
+            saveGlmWebToken('')
+            clearGlmWebProfile()
+          }
           logger.info?.(`dsh-codearts-checkin: 已退出账号 ${channel}/${accountId}`)
           json(res, 200, { ok: true, removed, state: await collectStatus(deps) })
           return
@@ -1696,6 +2245,110 @@ export function apply(ctx) {
         if (req.method === 'POST' && route === '/accounts/add') {
           const body = await readJson(req)
           const channel = typeof body.channel === 'string' ? body.channel : ''
+          // 清言没有插件 OAuth 回跳，按三条路径自动拿登录态：
+          //   1) 设备装了清言桌面客户端 → 直接读它的 cookie 库（客户端未运行时可用）；
+          //   2) 专用 Edge/Chrome + 临时辅助扩展：手机号验证码 / 微信扫码登录后自动回传；
+          //   3) 都不可用 → 像另两个渠道一样返回 loginUrl，由前端 window.open 在默认浏览器打开。
+          // 手动粘贴始终保留作兜底。
+          if (channel === GLM_WEB_PROVIDER) {
+            // 1) 静默登录：设备装了清言客户端并登录过，客户端未运行时直接读它的
+            //    cookie 库（含 HttpOnly 的 chatglm_refresh_token），校验后直接导入并
+            //    带回账号昵称/脱敏手机号，前端立刻显示当前账号与可用模型。
+            //    传 { mode: 'browser' } 可跳过这一步，显式用浏览器登录另一个账号。
+            const forceBrowser = body.mode === 'browser'
+            const local = forceBrowser ? undefined : await readGlmWebLocalToken(logger)
+            let localReason = typeof local?.reason === 'string' ? local.reason : ''
+            if (local?.token !== undefined) {
+              const checked = await inspectGlmWebToken(local.token, logger)
+              if (checked.valid) {
+                try {
+                  const saved = await upsertGlmWebAccount(local.token, { account: checked.account })
+                  try { saveGlmWebToken(local.token) } catch { /* 旧版镜像失败不影响账号池 */ }
+                  if (checked.account !== undefined) saveGlmWebProfile(checked.account, glmIdentityKeyOf(local.token))
+                  invalidateStatusCache()
+                  logger.info?.(
+                    `dsh-codearts-checkin: 已从本机清言客户端静默登录${checked.account?.name ? `（${checked.account.name}）` : ''}（${saved.created ? '新增' : '更新'}账号）`,
+                  )
+                  json(res, 200, {
+                    ok: true, channel, mode: 'imported',
+                    source: local.source ?? 'chatglm-desktop',
+                    accountId: saved.accountId,
+                    ...(saved.created ? {} : { updated: true }),
+                    ...(checked.account === undefined ? {} : { account: checked.account }),
+                  })
+                  return
+                } catch { /* 保存失败继续走浏览器登录 */ }
+              }
+              localReason = checked.guest === true
+                ? '本机清言客户端当前是访客登录态，需在客户端登录真实账号'
+                : '本机清言客户端登录态已失效'
+              logger.warn?.(`dsh-codearts-checkin: ${localReason}，改用浏览器登录`)
+            }
+            const mobile = isMobileRequest(req)
+            let browserError = glmWebLogin.testBrowserError
+            if (browserError === '' && mobile && process.platform === 'android') {
+              // 只有插件本身跑在手机上（没有桌面浏览器）时才无法拉起登录窗口；
+              // 手机浏览器远程访问电脑端 DSH 时仍由电脑启动登录窗口，手机上通过
+              // `/glm-web/login/qr` 看实时登录画面扫码。
+              browserError = '当前插件运行在手机端，无法启动带登录工具的本机浏览器'
+            }
+            if (browserError === '') {
+              const callbackUrl = callbackUrlOf(req)
+              if (callbackUrl !== '') {
+                const state = randomBytes(16).toString('hex')
+                glmWebLogin.state = state
+                glmWebLogin.callbackUrl = callbackUrl
+                glmWebLogin.at = Date.now()
+                // 关掉上一次还开着的专用登录窗口；每次登录用独立 profile，
+                // 即使旧进程还没退干净也不会抢单实例锁（旧版闪退的根因）。
+                try { glmWebLogin.closeBrowser?.() } catch { /* 已退出 */ }
+                glmWebLogin.closeBrowser = undefined
+                glmWebLogin.session = undefined
+                try {
+                  const started = await startGlmWebBrowserLogin({
+                    callbackUrl,
+                    state,
+                    home: dshHome(),
+                    logger,
+                  })
+                  glmWebLogin.closeBrowser = started.close
+                  glmWebLogin.session = started
+                  json(res, 200, {
+                    ok: true, channel, mode: 'browser', mobile,
+                    state, loginUrl: started.loginUrl, browser: started.browser,
+                  })
+                  return
+                } catch (error) {
+                  browserError = String(error?.message ?? error)
+                  glmWebLogin.state = ''
+                  glmWebLogin.callbackUrl = ''
+                  glmWebLogin.session = undefined
+                  logger.warn?.(`dsh-codearts-checkin: 清言登录浏览器启动失败，改用默认浏览器：${browserError}`)
+                }
+              } else {
+                browserError = '无法获取本机回调地址'
+              }
+            }
+            // 3) 兜底：把 loginUrl 交给前端 window.open（与 buddy / codearts 通道一致）；
+            //    也说明本机客户端登录态为何没读到、专用浏览器为何没起来。
+            const reasons = []
+            if (localReason !== '') reasons.push(localReason)
+            if (browserError !== '') reasons.push(browserError)
+            if (reasons.length === 0) reasons.push('无法自动启动登录窗口')
+            // 非手机端直接由服务端拉起系统默认浏览器：不依赖前端弹窗权限，
+            // 专用登录窗口起不来/闪退时兜底仍然能打开登录页。
+            const opened = mobile || glmWebLogin.testBrowserError !== ''
+              ? false
+              : openSystemBrowser(GLM_WEB_ORIGIN)
+            json(res, 200, {
+              ok: true, channel, mode: 'browser-url',
+              mobile,
+              opened,
+              loginUrl: GLM_WEB_ORIGIN,
+              message: `${reasons.join('；')}；已改用系统默认浏览器打开清言登录页${mobile ? '（手机端若已装清言 App，可在登录页用 App 登录；无法自动回传时再手动粘贴登录态）' : ''}`,
+            })
+            return
+          }
           if (channel !== 'buddy' && channel !== 'workbuddy' && channel !== 'codearts') {
             json(res, 400, { error: `不支持添加渠道 ${channel || '(空)'}` })
             return
@@ -1936,6 +2589,22 @@ export function apply(ctx) {
 
 /** 仅探针使用：提示是纯内存态，端到端测试需要从外部注入一条。 */
 export const __noticesForTests = { push: pushNotice, clear: clearNotices, list: recentNotices }
+
+/** 仅离线测试使用：不拉起浏览器，直接注入一次性登录 state 验证回调闭环。 */
+export const __glmWebLoginForTests = {
+  begin(state, callbackUrl = 'http://127.0.0.1:9983/api/codearts-checkin/glm-web/login/callback') {
+    glmWebLogin.state = state
+    glmWebLogin.callbackUrl = callbackUrl
+    glmWebLogin.at = Date.now()
+  },
+  /** 模拟「本机找不到可用的 Edge / Chrome 浏览器」，验证 loginUrl 兜底路径。 */
+  disableBrowser(reason = '未找到可用的 Edge / Chrome 浏览器') {
+    glmWebLogin.testBrowserError = reason
+  },
+  enableBrowser() {
+    glmWebLogin.testBrowserError = ''
+  },
+}
 
 // ─────────────────────────────────────────────────────────────
 // 此插件由 WorkBuddy 设计，并参考 Our Free Model 开发。
