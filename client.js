@@ -298,7 +298,7 @@ window.__ModuleLoader__.load({
                 + ` · 队列 ${queue.queueLength ?? 0} · ${queue.model}`))
     }
 
-    function ChannelCard({ channel, onAct, onAdd, onBrowserLogin, onManualToken, acting, adding, sessions, queue, onAbortSessions, onProbeQueue, tokenForm, tokenValue, tokenError, savingToken, onTokenChange, onSaveToken, onCloseToken }) {
+    function ChannelCard({ channel, onAct, onAdd, onBrowserLogin, onManualToken, onWechatQr, onCloseWechatQr, wechatQr, acting, adding, sessions, queue, onAbortSessions, onProbeQueue, tokenForm, tokenValue, tokenError, savingToken, onTokenChange, onSaveToken, onCloseToken }) {
       const total = channel.accounts.length
       // 同一华为云账号被登录两次时，它的额度只能算一次：否则标题行的「剩余」
       // 会显示成两倍（用户看到的就是「积分不准确」）。
@@ -337,6 +337,14 @@ window.__ModuleLoader__.load({
                 onClick: () => onManualToken(channel),
               }, '手动粘贴登录态')
               : null,
+            // 微信扫码登录：引擎直连生成二维码 + 轮询换 token，手机端与 PC 通用。
+            channel.id === 'glm-web'
+              ? h('button', {
+                type: 'button', className: 'dcs_btn ghost',
+                disabled: adding !== '' || savingToken || wechatQr !== null,
+                onClick: () => onWechatQr(channel),
+              }, wechatQr !== null ? '扫码中…' : '微信扫码登录')
+              : null,
             h('button', {
               type: 'button', className: 'dcs_btn ghost',
               disabled: adding !== '',
@@ -371,6 +379,30 @@ window.__ModuleLoader__.load({
                   disabled: savingToken || tokenValue.trim() === '',
                   onClick: onSaveToken,
                 }, savingToken ? '保存中…' : '保存登录态')))
+            : null,
+          // 微信扫码登录面板：二维码内嵌（data URL），手机端长按识别即可完成登录。
+          wechatQr !== null && channel.id === 'glm-web'
+            ? h('div', { className: 'dcs_token dcs_wechatqr' },
+              h('p', { className: 'dcs_tokentitle' }, '微信扫码登录智谱清言'),
+              typeof wechatQr.qrDataUrl === 'string'
+                ? h('div', { className: 'dcs_qrimg' },
+                  h('img', {
+                    src: wechatQr.qrDataUrl,
+                    alt: '微信登录二维码',
+                    style: { width: '180px', height: '180px', display: 'block' },
+                  }))
+                : h('p', { className: 'dcs_dim' }, wechatQr.message ?? '正在生成二维码…'),
+              h('p', { className: 'dcs_dim' },
+                wechatQr.status === 'scanned' ? '已扫码：请在手机上确认登录'
+                  : wechatQr.status === 'booting' ? '正在生成二维码…'
+                    : wechatQr.status === 'waiting' ? '等待扫码：微信扫一扫，或在手机上长按识别'
+                      : wechatQr.message ?? ''),
+              h('div', { className: 'dcs_tokenacts' },
+                h('button', {
+                  type: 'button', className: 'dcs_btn ghost',
+                  disabled: false,
+                  onClick: onCloseWechatQr,
+                }, '取消')))
             : null,
           // 后台登录的成败只在这里说：否则「点了一次没反应」会让人反复点。
           // 每条都带时间：不带时间的话，十分钟前的失败看起来就像刚刚发生的。
@@ -508,6 +540,41 @@ window.__ModuleLoader__.load({
         }, 2000)
         return () => clearInterval(timer)
       }, [glmQrOpen])
+      // 微信扫码登录（v0.9.21+）：二维码由引擎直连微信开放平台生成并内嵌，
+      // 手机端长按识别即可，全程不需要系统浏览器、不需要手动粘贴 token。
+      const [wechatQr, setWechatQr] = useState(null) // { sessionId, qrDataUrl?, status, message }
+      const wechatQrSessionId = typeof wechatQr?.sessionId === 'string' ? wechatQr.sessionId : null
+      useEffect(() => {
+        if (wechatQrSessionId === null) return undefined
+        const sessionId = wechatQrSessionId
+        let stopped = false
+        ;(async () => {
+          // 服务端每次是 ~25 秒的长轮询；循环串行发，绝不能并发叠请求。
+          while (!stopped) {
+            try {
+              const res = await api(`/glm-web/wechat-qr/status?sessionId=${encodeURIComponent(sessionId)}`, { timeout: 60_000 })
+              if (stopped) return
+              if (res?.status === 'success') {
+                setWechatQr(null)
+                setNotice(`微信扫码登录成功：${res.nickname ?? '清言账号'}（${res.created === true ? '新增' : '更新'}账号池条目），模型选择器与每日签到现在可用了。`)
+                await load(true)
+                return
+              }
+              if (res?.status === 'expired' || res?.status === 'cancelled') {
+                setWechatQr(q => (q !== null && q.sessionId === sessionId
+                  ? { ...q, sessionId: null, status: res.status, message: res.message ?? '二维码已失效，请重新点「微信扫码登录」' }
+                  : q))
+                return
+              }
+              setWechatQr(q => (q !== null && q.sessionId === sessionId
+                ? { ...q, status: res?.status ?? 'waiting', message: res?.message ?? '' }
+                : q))
+            } catch { /* 网络抖动：停一拍再试 */ }
+            await new Promise(resolve => setTimeout(resolve, 800))
+          }
+        })()
+        return () => { stopped = true }
+      }, [wechatQrSessionId])
 
       /**
        * 读状态。
@@ -784,6 +851,29 @@ window.__ModuleLoader__.load({
           setActing('')
         }
       }, [load])
+
+      /** 微信扫码登录：引擎直连微信开放平台生成二维码并轮询换 token，手机端与 PC 同一套。 */
+      const startWechatQr = useCallback(async channel => {
+        if (channel.id !== 'glm-web') return
+        setWechatQr({ status: 'booting', message: '正在生成二维码…' })
+        setError(null)
+        setNotice('')
+        try {
+          const res = await api('/glm-web/wechat-qr', { method: 'POST', timeout: 30_000 })
+          if (res?.ok !== true) throw new Error(res?.error ?? '生成二维码失败')
+          setWechatQr({
+            sessionId: res.sessionId,
+            qrDataUrl: res.qrDataUrl,
+            status: 'waiting',
+            message: '请用微信扫码，或在手机上长按识别二维码；确认后自动导入',
+          })
+        } catch (e) {
+          setWechatQr(null)
+          setError(String(e?.message ?? e))
+        }
+      }, [])
+
+      const closeWechatQr = useCallback(() => setWechatQr(null), [])
 
       const add = useCallback(async (channel, options = {}) => {
         if (adding !== '') return
@@ -1162,6 +1252,9 @@ window.__ModuleLoader__.load({
             onAdd: add,
             onBrowserLogin: channel => add(channel, { mode: 'browser' }),
             onManualToken: manualToken,
+            onWechatQr: startWechatQr,
+            onCloseWechatQr: closeWechatQr,
+            wechatQr,
             acting,
             adding,
             sessions: channel.id === 'codearts' ? sessions : null,

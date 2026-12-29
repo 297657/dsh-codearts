@@ -88,6 +88,9 @@ import {
   credentialFromStorage,
   fetchGlmWebStatus,
   claimGlmWeb,
+  startWechatQrLogin,
+  pollWechatQrLogin,
+  WECHAT_QR_SESSION_TTL_MS,
   ORIGIN as GLM_WEB_ORIGIN,
 } from './lib/glm-web.js'
 import { startGlmWebBrowserLogin, readChatglmDesktopToken, openSystemBrowser } from './lib/glm-web-login.js'
@@ -114,6 +117,13 @@ const glmWebLogin = {
   testBrowserError: '',
 }
 const GLM_WEB_LOGIN_TTL_MS = 6 * 60_000
+
+/**
+ * 微信扫码登录会话表（sessionId → { uuid, state, qrDataUrl, at }）。
+ * 会话由「POST /glm-web/wechat-qr」创建、状态轮询消费，过期/成功/换号后删除。
+ * 只存 uuid 与 state，不存凭据。
+ */
+const wechatQrSessions = new Map()
 
 /** 读本机清言桌面客户端登录态；任何异常都只降级，不影响后续浏览器登录。 */
 async function readGlmWebLocalToken(log = logger) {
@@ -1991,6 +2001,69 @@ export function apply(ctx) {
           }
           res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' })
           res.end(shot)
+          return
+        }
+        if (req.method === 'POST' && route === '/glm-web/wechat-qr') {
+          // 微信扫码登录（手机端与 PC 同一套流程，无需系统浏览器）：
+          // 生成微信开放平台二维码内嵌到设置页，引擎自己长轮询 code 换 token。
+          try {
+            for (const [id, row] of wechatQrSessions) {
+              if (Date.now() - row.at > WECHAT_QR_SESSION_TTL_MS) wechatQrSessions.delete(id)
+            }
+            const session = await startWechatQrLogin({ signal: AbortSignal.timeout(15_000) })
+            const sessionId = randomBytes(12).toString('hex')
+            wechatQrSessions.set(sessionId, { uuid: session.uuid, state: session.state, qrDataUrl: session.qrDataUrl, at: Date.now() })
+            logger.info?.('dsh-codearts-checkin: 已生成微信扫码登录二维码')
+            json(res, 200, { ok: true, sessionId, qrDataUrl: session.qrDataUrl, expiresInMs: WECHAT_QR_SESSION_TTL_MS })
+          } catch (error) {
+            logger.warn?.(`dsh-codearts-checkin: 生成微信扫码二维码失败：${error?.message ?? error}`)
+            json(res, 502, { ok: false, error: String(error?.message ?? error) })
+          }
+          return
+        }
+        if (req.method === 'GET' && route === '/glm-web/wechat-qr/status') {
+          // 长轮询一次微信侧状态（最多挂 ~25s）；拿到 code 就直接换 token 并 upsert 进账号池。
+          const url = new URL(req.url, `http://${req.headers.host ?? 'localhost'}`)
+          const sessionId = String(url.searchParams.get('sessionId') ?? '')
+          const session = wechatQrSessions.get(sessionId)
+          if (session === undefined || Date.now() - session.at > WECHAT_QR_SESSION_TTL_MS) {
+            wechatQrSessions.delete(sessionId)
+            json(res, 200, { ok: true, status: 'expired', message: '二维码已过期，请重新生成' })
+            return
+          }
+          let poll
+          try {
+            poll = await pollWechatQrLogin({ uuid: session.uuid, signal: AbortSignal.timeout(45_000) })
+          } catch (error) {
+            logger.warn?.(`dsh-codearts-checkin: 微信扫码状态轮询失败：${error?.message ?? error}`)
+            json(res, 502, { ok: false, error: String(error?.message ?? error) })
+            return
+          }
+          if (poll.status !== 'success') {
+            if (poll.status === 'expired' || poll.status === 'cancelled') wechatQrSessions.delete(sessionId)
+            json(res, 200, { ok: true, status: poll.status, ...(poll.message === undefined ? {} : { message: poll.message }) })
+            return
+          }
+          wechatQrSessions.delete(sessionId)
+          const saved = await upsertGlmWebAccount(poll.refreshToken, { account: poll.account }).catch(error => {
+            logger.warn?.(`dsh-codearts-checkin: 微信扫码登录态写入账号池失败：${error?.message ?? error}`)
+            return undefined
+          })
+          if (saved === undefined) {
+            json(res, 200, { ok: false, status: 'success', error: '登录态已获取但写入账号池失败（凭据服务不可用？）' })
+            return
+          }
+          if (poll.account !== undefined) saveGlmWebProfile(poll.account, glmIdentityKeyOf(poll.refreshToken))
+          invalidateStatusCache()
+          logger.info?.(`dsh-codearts-checkin: 微信扫码登录成功（${saved.created ? '新增' : '更新'}账号 ${saved.nickname}）`)
+          json(res, 200, {
+            ok: true,
+            status: 'success',
+            accountId: saved.accountId,
+            nickname: saved.nickname,
+            created: saved.created,
+            state: await collectStatus(deps),
+          })
           return
         }
         if (req.method === 'POST' && route === '/glm-web/import') {

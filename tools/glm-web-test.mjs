@@ -228,7 +228,7 @@ await test('线上动态模型目录：selected_model 与推理强度进入请�
   assert.ok(calls.some(row => row.url.includes('/chatglm/agent-api/operation/detail?tag=available_models')))
   const resolved = await adapter.resolveModel('glm-web', 'glm-web/glm-5.3')
   assert.deepEqual(resolved.reasoning.efforts.map(e => e.id), ['off', 'medium'])
-  assert.equal(resolved.reasoning.defaultEffort, 'off')
+  assert.equal(resolved.reasoning.defaultEffort, 'medium', '默认档位与另两渠道对齐用「深度」，不再默认快速')
   // DSH 契约：effort.id 非空且唯一、name 非空、defaultEffort 在列表内
   for (const row of models) {
     const info = await adapter.resolveModel('glm-web', row.id)
@@ -953,7 +953,133 @@ await test('设备装了清言客户端时，「添加账号」直接导入登�
   }
 })
 
-console.log(failures === 0 ? '\n全部通过' : `\n${failures} 项失败`)
-// apply() 会挂后台端口探测/文件监听，测试收尾后主动结束进程；
+// ── v0.9.21 增补：工具调用解析陷阱 + 微信扫码登录 ──────────────────────────
+
+await test('工具调用解析：Windows 路径转义陷阱与模型自纠错混排', () => {
+  const BS = String.fromCharCode(92)
+  const mk = inner => inner.split('@B@').join(BS)
+  // 1. 单反斜杠路径（\U 非法转义）
+  const single = JSON.parse(parseFirst(mk('[call:edit_file]{"file_path":"C:@B@Users@B@test@B@hello.txt","content":"hi"}[/call]')).arguments)
+  assert.equal(single.file_path, mk('C:@B@Users@B@test@B@hello.txt'), '单反斜杠路径必须还原成真实反斜杠')
+  // 2. \t 合法转义陷阱：\tmp\test 不能被吃成 TAB+est
+  const trap = JSON.parse(parseFirst(mk('[call:edit_file]{"file_path":"D:@B@tmp@B@test@B@out.txt","content":"x"}[/call]')).arguments)
+  assert.equal(trap.file_path, mk('D:@B@tmp@B@test@B@out.txt'), '合法转义 \\t 在路径上下文里也不能吞字符')
+  // 3. 模型自纠错混排：残缺尝试 + 完整重发 → 只产出一条参数完整的调用
+  const mixed = mod.parseToolCalls(mk(
+    '[call:edit_file]{"file_path":"C:@B@Users@B@test@B@hello.txt","content":"x"}[/[function_calls]\n'
+    + '[call:edit_file]{"file_path":"C:@B@Users@B@test@B@hello.txt","content":"x"}[/call]'))
+  assert.equal(mixed.length, 1, `自纠错混排应去重成 1 条，实际 ${mixed.length}`)
+  assert.equal(JSON.parse(mixed[0].arguments).content, 'x')
+  assert.notEqual(JSON.parse(mixed[0].arguments).file_path, undefined, '混排解析不得产出空参数')
+  // 4. 已正确转义的 JSON 不被二次破坏（路径 \\ 保持一对、内容 \n 仍是真换行）
+  const legit = JSON.parse(parseFirst(mk('[call:edit_file]{"file_path":"C:@B@@B@Users@B@@B@a.txt","content":"line@B@nline2"}[/call]')).arguments)
+  assert.equal(legit.file_path, mk('C:@B@Users@B@a.txt'), '已转义的路径解析后就是单反斜杠真实路径')
+  assert.equal(legit.content, 'line\nline2', '合法 \\n 转义应解析为真实换行')
+
+  function parseFirst(raw) {
+    const calls = mod.parseToolCalls(raw)
+    assert.ok(Array.isArray(calls) && calls.length >= 1, `应解析出调用：${raw.slice(0, 60)}…`)
+    return calls[0]
+  }
+})
+
+await test('微信扫码登录：二维码生成、状态轮询映射与 code 换 token', async () => {
+  const uuid = 'test-uuid-123'
+  const calls = []
+  const fetchImpl = async (url, init) => {
+    calls.push({ url: String(url), init })
+    const text = String(url)
+    if (text.startsWith('https://open.weixin.qq.com/connect/qrconnect')) {
+      return new Response(`<html><script src="...uuid=${uuid}&"></script></html>`, { status: 200 })
+    }
+    if (text.startsWith('https://open.weixin.qq.com/connect/qrcode/')) {
+      return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-type': 'image/jpeg' } })
+    }
+    if (text.startsWith('https://lp.open.weixin.qq.com/connect/l/qrconnect')) {
+      return new Response("window.wx_errcode=408;window.wx_code='';", { status: 200 })
+    }
+    throw new Error(`未预期的请求：${text}`)
+  }
+  // 1. 生成：uuid 提取 + 二维码 data URL
+  const session = await mod.startWechatQrLogin({ fetchImpl, state: 'glmqr-state-x' })
+  assert.equal(session.uuid, uuid)
+  assert.equal(session.state, 'glmqr-state-x')
+  assert.match(session.qrDataUrl, /^data:image\/jpeg;base64,/)
+  assert.ok(calls.some(row => row.url.includes('appid=wx7b19c27985d99d60')), '必须用清言的微信 appid')
+  assert.ok(calls.some(row => row.url.includes(encodeURIComponent('https://chatglm.cn/WeChatLoginTransit'))), 'redirect_uri 指向清言中转页')
+  // 2. 轮询：等待态
+  const waiting = await mod.pollWechatQrLogin({ uuid, fetchImpl, timeoutMs: 1000 })
+  assert.equal(waiting.status, 'waiting')
+  // 3. 轮询：过期态
+  const expiredFetch = async url => new Response("window.wx_errcode=402;window.wx_code='';", { status: 200 })
+  assert.equal((await mod.pollWechatQrLogin({ uuid, fetchImpl: expiredFetch, timeoutMs: 1000 })).status, 'expired')
+  // 4. 轮询：已扫码态
+  const scannedFetch = async url => new Response("window.wx_errcode=404;window.wx_code='';", { status: 200 })
+  assert.equal((await mod.pollWechatQrLogin({ uuid, fetchImpl: scannedFetch, timeoutMs: 1000 })).status, 'scanned')
+  // 5. 轮询：确认 → code 换 token（校验 auth_code_login 请求体）
+  const REFRESH = `fake-refresh.${'x'.repeat(50)}`
+  const ACCESS = `fake-access.${'y'.repeat(50)}`
+  const confirmFetch = async (url, init) => {
+    calls.push({ url: String(url), init })
+    const text = String(url)
+    if (text.startsWith('https://lp.open.weixin.qq.com/')) {
+      return new Response(`window.wx_errcode=405;window.wx_code='wxcode123';`, { status: 200 })
+    }
+    if (text.endsWith('/chatglm/user-api/user/auth_code_login')) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      assert.equal(body.login_code, 'wxcode123', '必须把微信确认后的 code 作为 login_code 提交')
+      return Response.json({ status: 0, result: { access_token: ACCESS, refresh_token: REFRESH } })
+    }
+    if (text.endsWith('/chatglm/user-api/user/info')) {
+      return Response.json({ status: 0, result: { nickname: '微信扫码号', is_guest: false, member_info: { left_score: '100' } } })
+    }
+    throw new Error(`未预期的请求：${text}`)
+  }
+  const success = await mod.pollWechatQrLogin({ uuid, fetchImpl: confirmFetch, timeoutMs: 1000 })
+  assert.equal(success.status, 'success')
+  assert.equal(success.refreshToken, REFRESH)
+  assert.equal(success.account?.name, '微信扫码号')
+})
+
+await test('微信扫码登录：访客凭据被拒绝、路由会话过期不炸', async () => {
+  // 访客 refresh_token 不算登录态
+  const guestFetch = async (url, init) => {
+    const text = String(url)
+    if (text.startsWith('https://lp.open.weixin.qq.com/')) {
+      return new Response("window.wx_errcode=405;window.wx_code='wxguest';", { status: 200 })
+    }
+    if (text.endsWith('/chatglm/user-api/user/auth_code_login')) {
+      return Response.json({ status: 0, result: { access_token: GUEST_TOKEN, refresh_token: GUEST_TOKEN } })
+    }
+    throw new Error(`未预期的请求：${text}`)
+  }
+  await assert.rejects(
+    () => mod.pollWechatQrLogin({ uuid: 'u', fetchImpl: guestFetch, timeoutMs: 1000 }),
+    /访客登录态|无效的登录态/,
+  )
+  // 路由：不存在的 sessionId → 过期提示（不炸、不触碰上游）
+  if (typeof callRoute === 'function' && typeof getHandler === 'function') {
+    const handler = getHandler()
+    const miss = await callRoute(handler, 'GET', '/glm-web/wechat-qr/status?sessionId=nonexistent')
+    assert.equal(miss.json.status, 'expired')
+  }
+})
+
+await test('工具说明书预算：60k 字符下大工具集不再被截断', () => {
+  const tools = Array.from({ length: 30 }, (_, i) => ({
+    name: `tool_${i}`,
+    description: '一个描述较长的工具，用于模拟 DSH 全套工具集的 schema 体量。'.repeat(6),
+    parameters: { type: 'object', properties: { file_path: { type: 'string', description: '文件绝对路径' } }, required: ['file_path'] },
+  }))
+  const instructions = mod.renderToolInstructions(tools, { budgetChars: 60_000 })
+  for (const tool of tools) {
+    assert.ok(instructions.includes(`tool_${tools.indexOf(tool)}`) || instructions.includes(tool.name), `${tool.name} 不应被截断`)
+  }
+  const tiny = mod.renderToolInstructions(tools, { budgetChars: 3000 })
+  assert.match(tiny, /因长度限制未展开/, '超预算时仍如实标注截断')
+})
+
 // 延迟 100ms 让 stdout 完整 flush，避免管道下丢输出。
+
+console.log(failures === 0 ? '\n全部通过' : `\n${failures} 项失败`)
 setTimeout(() => process.exit(failures === 0 ? 0 : 1), 100)
