@@ -392,6 +392,90 @@ await test('端到端流式：刷新 token → 工具信封 → tool-call 事件
   assert.ok(calls.some(row => row.url.endsWith('/chatglm/backend-api/assistant/stream')))
 })
 
+await test('清言增量 SSE 不重复：if_increase_push 逐帧累加、结束快照只替换不拼接', async () => {
+  // 实测抓包形态：if_increase_push=true 的帧是增量片段，结束帧（false + part.status=finish）才是完整快照。
+  const calls = []
+  const frames = [
+    { conversation_id: 'conv-inc', status: 'init', meta_data: { if_increase_push: false }, parts: [] },
+    { conversation_id: 'conv-inc', status: 'init', meta_data: { if_increase_push: true }, parts: [{ logic_id: 'p1', status: 'init', content: [{ type: 'text', text: '现在' }] }] },
+    { conversation_id: 'conv-inc', status: 'init', meta_data: { if_increase_push: true }, parts: [{ logic_id: 'p1', status: 'init', content: [{ type: 'text', text: '是 10:30。' }] }] },
+    { conversation_id: 'conv-inc', status: 'init', meta_data: { if_increase_push: false }, parts: [{ logic_id: 'p1', status: 'finish', content: [{ type: 'text', text: '现在是 10:30。' }] }] },
+    { conversation_id: 'conv-inc', status: 'finish', meta_data: { if_increase_push: false }, parts: [{ logic_id: 'p1', status: 'finish', content: [{ type: 'text', text: '现在是 10:30。' }] }] },
+  ]
+  const client = mod.createGlmWebClient({ fetchImpl: fakeFetch(calls, frames), logger: quiet, minIntervalMs: 0 })
+  let answer = ''
+  for await (const ev of client.chat({
+    credential: FAKE_TOKEN, assistantId: 'a', selectedModel: 'glm-5.3-flash', prompt: 'hi',
+  })) {
+    if (ev.kind === 'text') answer += ev.delta
+  }
+  assert.equal(answer, '现在是 10:30。', '结束快照既不能丢也不能被重复拼到正文后面')
+})
+
+await test('清言多段 logic_id 增量按出现顺序拼接，思考与正文互不串段', async () => {
+  const calls = []
+  const frames = [
+    { conversation_id: 'conv-multi', status: 'init', meta_data: { if_increase_push: true }, parts: [{ logic_id: 't', status: 'init', content: [{ type: 'think', think: '思考' }] }] },
+    { conversation_id: 'conv-multi', status: 'init', meta_data: { if_increase_push: false }, parts: [{ logic_id: 't', status: 'finish', content: [{ type: 'think', think: '思考完成' }] }] },
+    { conversation_id: 'conv-multi', status: 'init', meta_data: { if_increase_push: true }, parts: [{ logic_id: 'a', status: 'init', content: [{ type: 'text', text: 'A1' }] }] },
+    { conversation_id: 'conv-multi', status: 'init', meta_data: { if_increase_push: true }, parts: [{ logic_id: 'a', status: 'init', content: [{ type: 'text', text: 'A2' }] }] },
+    { conversation_id: 'conv-multi', status: 'finish', meta_data: { if_increase_push: false }, parts: [
+      { logic_id: 't', status: 'finish', content: [{ type: 'think', think: '思考完成' }] },
+      { logic_id: 'a', status: 'finish', content: [{ type: 'text', text: 'A1A2' }] },
+    ] },
+  ]
+  const client = mod.createGlmWebClient({ fetchImpl: fakeFetch(calls, frames), logger: quiet, minIntervalMs: 0 })
+  let answer = ''
+  let thought = ''
+  for await (const ev of client.chat({
+    credential: FAKE_TOKEN, assistantId: 'a', selectedModel: 'glm-5.3-flash', prompt: 'hi',
+  })) {
+    if (ev.kind === 'text') answer += ev.delta
+    if (ev.kind === 'reasoning') thought += ev.delta
+  }
+  assert.equal(answer, 'A1A2')
+  assert.equal(thought, '思考完成')
+})
+
+await test('清言思考内容走 reasoning-delta 事件，不被装配器当成正文', async () => {
+  const calls = []
+  const frames = [
+    { conversation_id: 'conv-think', status: 'init', meta_data: { if_increase_push: true }, parts: [{ logic_id: 't', status: 'init', content: [{ type: 'think', think: '想' }] }] },
+    { conversation_id: 'conv-think', status: 'finish', meta_data: { if_increase_push: false }, parts: [
+      { logic_id: 't', status: 'finish', content: [{ type: 'think', think: '想完了' }] },
+      { logic_id: 'a', status: 'finish', content: [{ type: 'text', text: '答案' }] },
+    ] },
+  ]
+  const fetchImpl = fakeFetch(calls, frames)
+  const client = mod.createGlmWebClient({ fetchImpl, logger: quiet, minIntervalMs: 0 })
+  const adapter = new mod.GlmWebAdapter({ client, getRefreshToken: async () => FAKE_TOKEN, logger: quiet })
+  const events = await collect(adapter.stream({
+    model: 'glm-web/chat',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+  }))
+  const reasoningIndex = events.find(e => e.type === 'block-start' && e.blockType === 'reasoning')?.index
+  assert.equal(typeof reasoningIndex, 'number')
+  assert.ok(events.some(e => e.type === 'reasoning-delta' && e.index === reasoningIndex))
+  assert.equal(events.some(e => e.type === 'text-delta' && e.index === reasoningIndex), false, '正文增量不能挂在 reasoning 块的 index 上')
+})
+
+await test('纯文本回答不触发额外重试（tools 非空也只调一次上游）', async () => {
+  const calls = []
+  const frames = [
+    { conversation_id: 'conv-plain', status: 'finish', meta_data: { if_increase_push: true }, parts: [{ logic_id: 'a', status: 'finish', content: [{ type: 'text', text: '2' }] }] },
+  ]
+  const client = mod.createGlmWebClient({ fetchImpl: fakeFetch(calls, frames), logger: quiet, minIntervalMs: 0 })
+  const adapter = new mod.GlmWebAdapter({ client, getRefreshToken: async () => FAKE_TOKEN, logger: quiet })
+  const events = await collect(adapter.stream({
+    model: 'glm-web/chat',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '1+1?' }] }],
+    tools: [{ name: 'pwsh', description: '执行命令', parameters: { type: 'object', properties: { command: { type: 'string' } } } }],
+  }))
+  const streamCalls = calls.filter(row => String(row.url).endsWith('/chatglm/backend-api/assistant/stream'))
+  assert.equal(streamCalls.length, 1, '普通回答不应再白调一次模型')
+  assert.equal(events.filter(e => e.type === 'text-delta').map(e => e.text).join(''), '2')
+})
+
 await test('未配置登录态时给出明确错误，不发任何请求', async () => {
   const calls = []
   const client = mod.createGlmWebClient({ fetchImpl: fakeFetch(calls, []), logger: quiet })
@@ -1135,6 +1219,101 @@ await test('工作流误路由修复与残缺信封零泄漏（真实事故回�
   const bareRun = await runStream([[{ kind: 'text', delta: '[call:pwsh]{"command":"ls"}[/call]\n[call:pwsh]{"command":"pwd"}[/call]' }]])
   assert.equal(bareRun.filter(e => e.type === 'tool-call-delta').length, 2)
   assert.equal(bareRun.filter(e => e.type === 'text-delta').map(e => e.text).join(''), '')
+})
+
+await test('Agent / 任务模式：端点路由、请求体字段、增量与快照归并、积分消耗解析', async () => {
+  const seen = []
+  const makeFetch = frames => async (url, init) => {
+    seen.push({ url: String(url), body: JSON.parse(init.body) })
+    return sseResponse(frames)
+  }
+  // engine_agent：增量片段 + finish 快照 + tool_calls 片段 + right_left
+  const engineFrames = [
+    { conversation_id: 'conv-eng', status: 'init', meta_data: { if_increase_push: false }, parts: [{ logic_id: 'ws1', model: 'workspace', meta_data: { engine: { node: 'up_workspace' } }, status: 'init', content: [] }] },
+    { conversation_id: 'conv-eng', status: 'init', meta_data: { if_increase_push: true }, parts: [{ logic_id: 'a1', model: 'moe_52', meta_data: { engine: { node: 'agent' } }, status: 'init', content: [{ type: 'tool_calls', tool_calls: { id: 'tc1', name: 'Bash' } }] }] },
+    { conversation_id: 'conv-eng', status: 'init', meta_data: { if_increase_push: true }, parts: [{ logic_id: 'a1', model: 'moe_52', meta_data: { engine: { node: 'agent' } }, status: 'init', content: [{ type: 'tool_calls', tool_calls: { id: 'tc1', name: 'Bash', arguments: '{"command":"ec' } }] }] },
+    { conversation_id: 'conv-eng', status: 'init', meta_data: { if_increase_push: true }, parts: [{ logic_id: 'a1', model: 'moe_52', meta_data: { engine: { node: 'agent' } }, status: 'init', content: [{ type: 'tool_calls', tool_calls: { id: 'tc1', arguments: 'ho hi"}' } }] }] },
+    { conversation_id: 'conv-eng', status: 'init', meta_data: { if_increase_push: false }, parts: [{ logic_id: 'a1', model: 'moe_52', status: 'finish', content: [{ type: 'tool_calls', tool_calls: { id: 'tc1', name: 'Bash', arguments: '{"command":"echo hi"}' } }] }] },
+    { conversation_id: 'conv-eng', status: 'init', meta_data: { if_increase_push: true }, parts: [{ logic_id: 't2', model: 'moe_52', status: 'init', content: [{ type: 'think', think: '先' }] }] },
+    { conversation_id: 'conv-eng', status: 'init', meta_data: { if_increase_push: true }, parts: [{ logic_id: 't2', model: 'moe_52', status: 'init', content: [{ type: 'think', think: '思考' }] }] },
+    { conversation_id: 'conv-eng', status: 'init', meta_data: { if_increase_push: true }, parts: [{ logic_id: 'x1', model: 'moe_52', status: 'init', content: [{ type: 'text', text: '完成' }] }] },
+    { conversation_id: 'conv-eng', status: 'init', meta_data: { if_increase_push: true }, parts: [{ logic_id: 'x1', model: 'moe_52', status: 'init', content: [{ type: 'text', text: '结果' }] }] },
+    { conversation_id: 'conv-eng', status: 'finish', meta_data: { if_increase_push: false, right_left: { engine_agent: 2 } }, parts: [{ logic_id: 'x1', model: 'moe_52', status: 'finish', content: [{ type: 'text', text: '完成结果' }] }] },
+  ]
+  let doneInfo
+  let outText = ''
+  let outReasoning = ''
+  for await (const ev of mod.streamAgentChat({
+    accessToken: FAKE_TOKEN, chatMode: 'engine_agent', selectedModel: 'glm-5.3-flash', reasoningEffort: 'thinking',
+    prompt: '跑命令', deviceId: 'dev-1', fetchImpl: makeFetch(engineFrames),
+  })) {
+    if (ev.kind === 'text') outText += ev.delta
+    if (ev.kind === 'reasoning') outReasoning += ev.delta
+    if (ev.kind === 'done') doneInfo = ev
+  }
+  assert.ok(seen[0].url.endsWith('/chatglm/mainchat-api/engine/stream'))
+  assert.equal(seen[0].body.device_id, 'dev-1')
+  assert.equal(seen[0].body.work_permission, 'default')
+  assert.equal(seen[0].body.meta_data.chat_mode, 'engine_agent')
+  assert.equal(outText, '完成结果', '文本不应因结束快照重复拼接')
+  assert.equal(outReasoning, '先思考', 'think 增量累加')
+  assert.equal(doneInfo.creditUsed, 2)
+  assert.equal(doneInfo.toolCalls.length, 1)
+  assert.equal(doneInfo.toolCalls[0].name, 'Bash')
+  assert.equal(doneInfo.toolCalls[0].arguments, '{"command":"echo hi"}')
+  assert.equal(doneInfo.conversationId, 'conv-eng')
+
+  // chat_agent 走轻量任务端点
+  const taskFrames = [{ conversation_id: 'c2', status: 'finish', meta_data: { if_increase_push: false }, parts: [{ logic_id: 'k', status: 'finish', content: [{ type: 'text', text: 'ok' }] }] }]
+  await collect(mod.streamAgentChat({ accessToken: FAKE_TOKEN, chatMode: 'chat_agent', prompt: 'hi', fetchImpl: makeFetch(taskFrames) }))
+  assert.ok(seen[1].url.endsWith('/chatglm/agent-api/chat/stream'))
+  assert.equal(seen[1].body.meta_data.chat_mode, 'chat_agent')
+  assert.equal(seen[1].body.device_id, undefined, 'chat_agent 不带 device_id')
+})
+
+await test('适配器 Agent 分支：走 agentChat 不触碰本机工具，输出文本与积分提示', async () => {
+  const calls = []
+  const adapter = new mod.GlmWebAdapter({
+    client: {
+      async *chat() { throw new Error('不应调用免费网页 chat') },
+      async *agentChat(opts) {
+        calls.push(opts)
+        yield { kind: 'reasoning', delta: '想' }
+        yield { kind: 'text', delta: '云端已完成' }
+        yield { kind: 'done', conversationId: 'c', finished: true, creditUsed: 2 }
+      },
+    },
+    getRefreshToken: async () => FAKE_TOKEN,
+    logger: quiet,
+  })
+  adapter.findSpec = async () => mod.GLM_WEB_MODELS.find(m => m.id === 'glm-web/agent')
+  const events = await collect(adapter.stream({
+    model: 'glm-web/agent',
+    system: '你是助手',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '帮我调研' }] }],
+    tools: [{ name: 'pwsh', description: '本机命令' }],
+  }))
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].chatMode, 'engine_agent')
+  assert.equal(events.some(e => e.type === 'tool-call-delta'), false, '云端工具不应发给本机执行')
+  const text = events.filter(e => e.type === 'text-delta').map(e => e.text).join('')
+  assert.ok(text.includes('云端已完成') && text.includes('2'))
+  assert.ok(events.some(e => e.type === 'reasoning-delta' && e.text === '想'))
+  assert.equal(events.at(-1).reason.kind, 'stop')
+})
+
+await test('工具历史压缩与工具名白名单、轮次上限提示', () => {
+  const longResult = 'X'.repeat(10_000)
+  const messages = []
+  for (let i = 0; i < 10; i += 1) {
+    messages.push({ role: 'tool', toolCallId: `c${i}`, content: [{ type: 'text', text: longResult }] })
+  }
+  const transcript = mod.renderTranscript(messages, { toolResultLimit: 1_000, keepRecentTools: 2 })
+  assert.ok(transcript.includes('较早的工具结果已压缩省略'), '较早的工具结果应被压缩')
+  assert.ok(transcript.length < 30_000, `压缩后长度 ${transcript.length} 应远小于原始 ${messages.length * longResult.length}`)
+
+  const guide = mod.renderToolInstructions([{ name: 'web_search', description: '搜索', parameters: { type: 'object', properties: { query: { type: 'string' } } } }])
+  assert.ok(guide.includes('可调用工具名白名单') && guide.includes('web_search'))
 })
 
 console.log(failures === 0 ? '\n全部通过' : `\n${failures} 项失败`)

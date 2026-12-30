@@ -419,7 +419,7 @@ window.__ModuleLoader__.load({
               + '直接选 GLM-5.2 / deepseek-v4 等即可，额度按 UTC+8 自然日重置。')
             : channel.id === 'glm-web' && total > 0
               ? h('p', { className: 'dcs_note' },
-                '这些账号已接入模型选择器（provider glm-web）：打开模型列表即可选清言在线模型，多账号按「首选优先」轮转；每个账号的每日登录积分都会随自动签到一起领取。')
+                '这些账号已接入模型选择器（provider glm-web）：打开模型列表可选三类——GLM-5.3 / Flash（免费网页聊天，文本信封模拟工具，操作本机文件）、清言 · Agent（云端沙箱自主执行，约 2 积分/轮）、清言 · 任务（轻量任务模式，消耗积分）。多账号按「首选优先」轮转；每日登录积分随自动签到领取。')
               : null,
           total === 0
             ? h('p', { className: 'dcs_note' }, `还没有账号。点右上角「添加账号」——${addHint}`)
