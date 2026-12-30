@@ -1081,5 +1081,61 @@ await test('工具说明书预算：60k 字符下大工具集不再被截断', (
 
 // 延迟 100ms 让 stdout 完整 flush，避免管道下丢输出。
 
+await test('工作流误路由修复与残缺信封零泄漏（真实事故回归）', async () => {
+  const bs = String.fromCharCode(92)
+  // 截图同款：两个 [call:workflow] 连发，内部双引号未转义、路径单反斜杠、首段无 [/call] 直接接 [function_calls]
+  const q1 = String.fromCharCode(39)
+  const scriptPart = 'const ls = await tools.pwsh({ description: "搜索 codearts 相关文件", command: "Get-ChildItem -Path ' + q1 + 'D:'
+    + bs + 'deepseek_harness' + bs + 'resources' + bs + 'app.asar' + bs + 'dsh' + q1 + ' -Recurse' + q1 + ' });' + '\nreturn ls;'
+  const seg1 = '{"meta":{"name":"dsh-codearts-locate"},"script":"' + scriptPart + '[function_calls]\n'
+  const seg2 = '{"meta":{"name":"dsh-codearts-locate"},"script":"' + scriptPart + '"}'
+  const calls = mod.parseToolCalls('[function_calls]\n[call:workflow]' + seg1 + '[call:workflow]' + seg2 + '[/call]')
+  assert.ok(Array.isArray(calls) && calls.length >= 1)
+  const script = JSON.parse(calls[0].arguments).script
+  assert.ok(script.includes('Get-ChildItem') && script.includes('deepseek_harness'))
+  assert.ok(!script.includes('\t') && !script.includes('\r'), '路径不能被吃成制表符/回车')
+
+  // 说明书：列表里有 workflow + pwsh 时不再给「用 tools.pwsh 包进 workflow」的错误指引
+  const tools = [
+    { name: 'pwsh', description: '执行命令', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
+    { name: 'workflow', description: 'Run a JavaScript workflow script that orchestrates subagents', parameters: { type: 'object', properties: { script: { type: 'string' } }, required: ['script'] } },
+  ]
+  const guide = mod.renderToolInstructions(tools, { budgetChars: 60_000 })
+  assert.ok(!guide.includes('你唯一能直接调用的工具是 workflow'))
+  assert.ok(!guide.includes('await tools.<工具名>'))
+
+  // 适配器：无法修复的工具信封绝不 emitText 到正文，自动纠错重试成功
+  const spec = { id: 'glm-web/chat', assistantId: '65940acff94777010aa6b796', selectedModel: 'glm-5.3-flash', chatMode: '', reasoningEfforts: [{ effort: 'medium', upstream: 'thinking', display_name: '深度' }] }
+  const runStream = async passes => {
+    let idx = 0
+    const adapter = new mod.GlmWebAdapter({
+      client: { async *chat() { for (const e of passes[Math.min(idx++, passes.length - 1)]) yield e } },
+      getRefreshToken: async () => FAKE_TOKEN,
+      logger: quiet,
+    })
+    adapter.findSpec = async () => spec
+    const out = []
+    for await (const ev of adapter.stream({ model: 'glm-web/chat', messages: [{ role: 'user', content: '列目录' }], tools })) out.push(ev)
+    return out
+  }
+  const okRun = await runStream([
+    [{ kind: 'text', delta: '[function_calls]\n[call:pwsh]@@@@@@' }],
+    [{ kind: 'text', delta: '[function_calls]\n[call:pwsh]{"command":"dir"}[/call]\n[/function_calls]' }],
+  ])
+  const text1 = okRun.filter(e => e.type === 'text-delta').map(e => e.text).join('')
+  assert.ok(!text1.includes('[function_calls]') && !text1.includes('[call:'))
+  assert.equal(okRun.filter(e => e.type === 'tool-call-delta').length, 1)
+
+  // 重试仍失败：给干净中文兜底，不泄漏任何协议标记
+  const badRun = await runStream([[{ kind: 'text', delta: '[function_calls]\n[call:pwsh]@@@@@@' }]])
+  const text2 = badRun.filter(e => e.type === 'text-delta').map(e => e.text).join('')
+  assert.ok(text2.length > 0 && !text2.includes('[function_calls]') && !text2.includes('[call:') && !text2.includes('@@@@'))
+
+  // 裸 [call:...]（无 [function_calls] 外壳）也进工具模式，同批两条不互相截断
+  const bareRun = await runStream([[{ kind: 'text', delta: '[call:pwsh]{"command":"ls"}[/call]\n[call:pwsh]{"command":"pwd"}[/call]' }]])
+  assert.equal(bareRun.filter(e => e.type === 'tool-call-delta').length, 2)
+  assert.equal(bareRun.filter(e => e.type === 'text-delta').map(e => e.text).join(''), '')
+})
+
 console.log(failures === 0 ? '\n全部通过' : `\n${failures} 项失败`)
 setTimeout(() => process.exit(failures === 0 ? 0 : 1), 100)
