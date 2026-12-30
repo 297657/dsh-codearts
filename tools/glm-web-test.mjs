@@ -392,6 +392,49 @@ await test('端到端流式：刷新 token → 工具信封 → tool-call 事件
   assert.ok(calls.some(row => row.url.endsWith('/chatglm/backend-api/assistant/stream')))
 })
 
+await test('本机工具两轮闭环：DSH 调用事件 → role=tool 结果回灌 → 最终答复', async () => {
+  const calls = []
+  const responseFrames = [
+    [{ conversation_id: 'conv-tool-1', status: 'finish', parts: [{ content: [{ type: 'text', text: '[function_calls]\n[call:read]{"file_path":"D:/fixture.txt"}[/call]\n[/function_calls]' }] }] }],
+    [{ conversation_id: 'conv-tool-2', status: 'finish', parts: [{ content: [{ type: 'text', text: '文件内容是：上下文已保留。' }] }] }],
+  ]
+  const fetchImpl = fakeFetch(calls, [])
+  let requestIndex = 0
+  const sequencedFetch = async (url, init) => {
+    if (String(url).endsWith('/chatglm/backend-api/assistant/stream')) {
+      return fakeFetch(calls, responseFrames[requestIndex++])(url, init)
+    }
+    return fetchImpl(url, init)
+  }
+  const client = mod.createGlmWebClient({ fetchImpl: sequencedFetch, logger: quiet, minIntervalMs: 0 })
+  const adapter = new mod.GlmWebAdapter({ client, getRefreshToken: async () => FAKE_TOKEN, logger: quiet })
+  const tools = [{ name: 'read', description: '读取文件', parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] } }]
+  const first = await collect(adapter.stream({
+    model: 'glm-web/glm-5.3', tools, sessionId: 'tool-session',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '读取 fixture.txt' }] }],
+  }))
+  const toolCall = first.find(row => row.type === 'block-end' && row.block?.type === 'tool-call')?.block
+  assert.equal(toolCall?.name, 'read')
+  assert.equal(toolCall?.arguments, '{"file_path":"D:/fixture.txt"}')
+  assert.equal(first.at(-1).reason.kind, 'tool-calls', '首轮必须让 DSH 接手执行本机工具')
+  const second = await collect(adapter.stream({
+    model: 'glm-web/glm-5.3', tools, sessionId: 'tool-session',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '读取 fixture.txt' }] },
+      { role: 'assistant', content: [toolCall] },
+      { role: 'tool', toolCallId: toolCall.id, content: [{ type: 'text', text: '上下文已保留。' }] },
+    ],
+  }))
+  assert.equal(second.filter(row => row.type === 'text-delta').map(row => row.text).join(''), '文件内容是：上下文已保留。')
+  assert.equal(second.at(-1).reason.kind, 'stop')
+  const upstreamBodies = calls.filter(row => String(row.url).endsWith('/chatglm/backend-api/assistant/stream'))
+  assert.equal(upstreamBodies.length, 2)
+  const secondPrompt = JSON.parse(upstreamBodies[1].init.body).messages[0].content[0].text
+  assert.match(secondPrompt, /\[TOOL_RESULT for call_/)
+  assert.match(secondPrompt, /\(read\)/)
+  assert.match(secondPrompt, /上下文已保留。/)
+})
+
 await test('清言增量 SSE 不重复：if_increase_push 逐帧累加、结束快照只替换不拼接', async () => {
   // 实测抓包形态：if_increase_push=true 的帧是增量片段，结束帧（false + part.status=finish）才是完整快照。
   const calls = []
@@ -1271,6 +1314,39 @@ await test('Agent / 任务模式：端点路由、请求体字段、增量与快
   assert.equal(seen[1].body.device_id, undefined, 'chat_agent 不带 device_id')
 })
 
+await test('清言免费聊天与 Agent 均从 DSH 消息恢复跨轮上下文', async () => {
+  const calls = []
+  const adapter = new mod.GlmWebAdapter({
+    client: {
+      async *chat(opts) {
+        calls.push({ mode: 'chat', ...opts })
+        yield { kind: 'text', delta: '蓝鲸-742' }
+        yield { kind: 'done', conversationId: 'free-new', finished: true }
+      },
+      async *agentChat(opts) {
+        calls.push({ mode: 'agent', ...opts })
+        yield { kind: 'text', delta: '蓝鲸-742' }
+        yield { kind: 'done', conversationId: 'agent-new', finished: true }
+      },
+    },
+    getRefreshToken: async () => FAKE_TOKEN,
+    logger: quiet,
+  })
+  const messages = [
+    { role: 'user', content: [{ type: 'text', text: '我的暗号是蓝鲸-742，请记住。' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '记住了。' }] },
+    { role: 'user', content: [{ type: 'text', text: '我的暗号是什么？' }] },
+  ]
+  for (const [model, mode] of [['glm-web/chat', 'chat'], ['glm-web/agent', 'agent']]) {
+    await collect(adapter.stream({ model, messages, sessionId: 'same-dsh-session' }))
+    const call = calls.find(row => row.mode === mode)
+    assert.ok(call.prompt.includes('蓝鲸-742') && call.prompt.includes('记住了。'))
+    assert.ok(call.prompt.indexOf('蓝鲸-742') < call.prompt.lastIndexOf('我的暗号是什么？'))
+    assert.equal(call.conversationId, undefined, '历史由 DSH 重发，不绑定临时网页 conversation_id')
+  }
+  assert.equal(calls.length, 2)
+})
+
 await test('适配器 Agent 分支：走 agentChat 不触碰本机工具，输出文本与积分提示', async () => {
   const calls = []
   const adapter = new mod.GlmWebAdapter({
@@ -1290,11 +1366,20 @@ await test('适配器 Agent 分支：走 agentChat 不触碰本机工具，输�
   const events = await collect(adapter.stream({
     model: 'glm-web/agent',
     system: '你是助手',
-    messages: [{ role: 'user', content: [{ type: 'text', text: '帮我调研' }] }],
+    sessionId: 'dsh-session-1',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '记住暗号：蓝鲸-742' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '已记住暗号。' }] },
+      { role: 'user', content: [{ type: 'text', text: '暗号是什么？' }] },
+    ],
     tools: [{ name: 'pwsh', description: '本机命令' }],
   }))
   assert.equal(calls.length, 1)
   assert.equal(calls[0].chatMode, 'engine_agent')
+  assert.match(calls[0].prompt, /蓝鲸-742/, '上一轮用户内容必须随本轮请求发送')
+  assert.match(calls[0].prompt, /已记住暗号。/, '上一轮助手回答也必须保留')
+  assert.match(calls[0].prompt, /暗号是什么？/, '本轮提问必须放在完整历史末尾')
+  assert.ok(calls[0].prompt.indexOf('蓝鲸-742') < calls[0].prompt.indexOf('暗号是什么？'))
   assert.equal(events.some(e => e.type === 'tool-call-delta'), false, '云端工具不应发给本机执行')
   const text = events.filter(e => e.type === 'text-delta').map(e => e.text).join('')
   assert.ok(text.includes('云端已完成') && text.includes('2'))
